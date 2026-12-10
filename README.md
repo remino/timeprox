@@ -1,40 +1,45 @@
 timeprox
 ========
-
 https://remino.net/retrosurfing/  
 https://github.com/remino/timeprox
 
-Node.js HTTP proxy to the [Wayback Machine](https://web.archive.org) for retro browsers. By [remino](https://github.com/remino).
+Python HTTP proxy to the [Wayback Machine](https://web.archive.org) for retro browsers. By [remino](https://remino.net).
 
 ![Screenshot](screenshot.png)
 
 _Above: Screenshot of Netscape Navigator 2.01 on Windows for Workgroups 3.11 accessing via the timeprox HTTP proxy the front page of Yahoo! archived in 1998 by the Internet Archive's Wayback Machine. (2020-05-24)_
 
-If you like nostalgia and love toying with retro operating systems and software from the late 90s, there's one thing missing: access the WWW, or the World Wide Web (we just call that the Web today).
+If you like nostalgia and love toying with retro operating systems and software from the late 90s, there's one thing missing: access to the WWW, or the World Wide Web (we just call that the Web today).
 
-Accessing the modern Web via an old browser typically doesn't work. Most sites require SSL nowadays and any implementation of HTTPS in those browsers is outdated. And in turn, trying to mimic the Web back then through a proxy doesn't work in modern browsers, since they also require more security and often force redirect to HTTPS sites.
+Accessing the modern Web via an old browser typically doesn't work. Most sites require SSL nowadays and any implementation of HTTPS in those browsers is outdated. In turn, trying to mimic the Web back then through a proxy doesn't work in modern browsers, since they also require more security and often force redirects to HTTPS sites.
 
-In other words, a retro OS and a retro browser need a retro Web. This is when _timeprox_ comes in.
+In other words, a retro OS and a retro browser need a retro Web. This is where _timeprox_ comes in.
 
-Simply have Node 20 or later installed, clone this repo, do `npm install` to install the requirements, then `npm start` to start. This will launch an HTTP proxy at port 3000. Set up your retro browser to use that proxy then browse the Web as you normally would. Now you're not only surfing, you're [_retrosurfing!_](https://remino.net/retrosurfing/)
+## Run locally
 
-By default, pages will be loaded from what was cached in 1998 or later, if there's anything. If nothing is found, you'll get a really boring 404 page.
+Install Python 3.10 or later, clone this repository, and run:
 
-The year is hardcoded, but feel free to change it and experiement. If there's anything you'd like to contribute, feel free to submit a pull request.
+```sh
+python -m pip install .
+timeprox
+```
+
+The HTTP proxy listens on port 3000 by default. Set your retro browser to use the proxy, then browse the Web as usual. Now you're not only surfing, you're [_retrosurfing!_](https://remino.net/retrosurfing/)
+
+By default, pages are loaded from captures around June 14, 1998, when available. Set `ARCHIVE_TIME` to a different Wayback timestamp prefix to change the target capture time. Set `PORT` to change the listening port.
+
+Timeprox uses the [`wayback` Python package](https://github.com/edgi-govdata-archiving/wayback) to load Wayback captures.
 
 ## Docker
 
-This is also available on Docker:
-
-```
-docker run remino/timeprox
+```sh
+docker run --rm -p 3000:3000 remino/timeprox
 ```
 
-The proxy server uses port 3000 by default.
+The proxy server uses port 3000 by default. Configure the browser to use the host's port 3000.
 
-Thanks to [kcleong](https://github.com/kcleong) for the Dockerfile.
+Thanks to [kcleong](https://github.com/kcleong) for the original Dockerfile.
 
 ## Contributing
 
-You know the drill. If you have anything you wish to contribute to this repo or something you want to fix, feel free to fork this repo and send a PR. I'll get to it... eventually.
-
+If you have anything you'd like to contribute or fix, feel free to fork the repo and send a pull request.
