@@ -21,10 +21,10 @@ Install Python 3.10 or later, clone this repository, and run:
 
 ```sh
 python -m pip install .
-timeprox
+python timeprox.py
 ```
 
-The HTTP proxy listens on port 3000 by default. Set your retro browser to use the proxy, then browse the Web as usual. Now you're not only surfing, you're [_retrosurfing!_](https://remino.net/retrosurfing/)
+The `timeprox` command is also installed in your Python environment's scripts directory. The HTTP proxy listens on port 3000 by default. Set your retro browser to use the proxy, then browse the Web as usual. Now you're not only surfing, you're [_retrosurfing!_](https://remino.net/retrosurfing/)
 
 By default, pages are loaded from captures around June 14, 1998, when available. Set `ARCHIVE_TIME` to a different Wayback timestamp prefix to change the target capture time. Set `PORT` to change the listening port.
 
