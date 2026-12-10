@@ -1,0 +1,218 @@
+"""Filesystem response cache with SQLite lookup metadata."""
+
+from dataclasses import dataclass
+import hashlib
+import json
+import os
+from pathlib import Path
+import re
+import sqlite3
+import tempfile
+from urllib.parse import quote, unquote, urlsplit
+
+
+DATABASE_NAME = "timeprox.sqlite3"
+READABLE_PATH_LIMIT = 128
+DEFAULT_PORTS = {"http": 80, "https": 443}
+
+
+@dataclass(frozen=True)
+class CacheEntry:
+    """A cached response and the capture URL that produced it."""
+
+    status: int
+    headers: dict
+    body: bytes
+    archive_url: str
+    capture_timestamp: str
+
+
+def default_cache_dir(environ=None):
+    """Return the XDG cache path, using the home cache directory as fallback."""
+    environ = os.environ if environ is None else environ
+    xdg_cache_home = environ.get("XDG_CACHE_HOME")
+    if xdg_cache_home:
+        return Path(xdg_cache_home).expanduser() / "timeprox"
+    return Path.home() / ".cache" / "timeprox"
+
+
+def resolve_cache_dir(cli_value=None, environ=None):
+    """Choose CLI, environment, or XDG cache directory in priority order."""
+    environ = os.environ if environ is None else environ
+    value = cli_value if cli_value is not None else environ.get("TIMEPROX_CACHE_DIR")
+    return Path(value).expanduser() if value else default_cache_dir(environ)
+
+
+def _safe_filename(path):
+    """Make a short, query-free filename suitable for the hash directory."""
+    name = unquote(path.rsplit("/", 1)[-1]) if path and not path.endswith("/") else ""
+    name = re.sub(r"[^A-Za-z0-9._-]+", "_", name).strip("._")
+    if not name:
+        return "index.html"
+    return name[:120]
+
+
+def _url_parts(request_url):
+    parsed = urlsplit(request_url)
+    scheme = parsed.scheme.lower()
+    host = parsed.hostname or ""
+    try:
+        port = parsed.port
+    except ValueError as error:
+        raise ValueError("URL contains an invalid port") from error
+    if ":" not in host:
+        try:
+            host = host.encode("idna").decode("ascii")
+        except UnicodeError:
+            pass
+    host = host.lower()
+    default_port = DEFAULT_PORTS.get(scheme)
+    effective_port = "" if port is None or port == default_port else str(port)
+    host_component = f"[{host}]" if ":" in host else host
+    host_component += f"_{effective_port}" if effective_port else ""
+    return parsed, scheme, host, effective_port, host_component
+
+
+def cache_location(request_url, capture_timestamp):
+    """Return a safe relative body path using the readable/hash layout."""
+    if not re.fullmatch(r"\d{1,14}", str(capture_timestamp)):
+        raise ValueError("capture timestamp must contain 1 to 14 digits")
+    parsed, scheme, host, port, host_component = _url_parts(request_url)
+    path = parsed.path or "/"
+    has_query = "?" in request_url.split("#", 1)[0]
+    segments = path.lstrip("/").split("/")
+    if path.endswith("/"):
+        segments = segments[:-1] + ["index.html"]
+    elif not segments[-1]:
+        segments[-1] = "index.html"
+    encoded_segments = [
+        quote(segment, safe="!$&'()*+,;=:@-._~") for segment in segments
+    ]
+    readable_parts = [capture_timestamp, scheme, host_component, *encoded_segments]
+    readable_path = "/".join(readable_parts)
+    ambiguous = (
+        has_query
+        or len(readable_path.encode("utf-8")) > READABLE_PATH_LIMIT
+        or path.endswith("/")
+        or path.rsplit("/", 1)[-1].lower() == "index.html"
+        or not path.isascii()
+        or path != path.lower()
+        or "//" in path
+        or any(segment in (".", "..") for segment in path.split("/"))
+    )
+    if not ambiguous:
+        return readable_path
+
+    identity = json.dumps(
+        [capture_timestamp, scheme, host, port, parsed.path or "/", parsed.query],
+        ensure_ascii=False,
+        separators=(",", ":"),
+    ).encode("utf-8")
+    digest = hashlib.sha256(identity).hexdigest()
+    filename = _safe_filename(path)
+    return "/".join(
+        [capture_timestamp, "hash", digest[0], digest[:2], digest, filename]
+    )
+
+
+class ResponseCache:
+    """SQLite index and filesystem bodies rooted at one cache directory."""
+
+    def __init__(self, root):
+        self.root = Path(root).expanduser()
+        self.database = self.root / DATABASE_NAME
+        self.root.mkdir(parents=True, exist_ok=True)
+        with self._connect() as connection:
+            connection.execute(
+                """
+                CREATE TABLE IF NOT EXISTS responses (
+                    request_url TEXT NOT NULL,
+                    requested_timestamp TEXT NOT NULL,
+                    capture_timestamp TEXT NOT NULL,
+                    relative_path TEXT NOT NULL,
+                    status INTEGER NOT NULL,
+                    headers TEXT NOT NULL,
+                    archive_url TEXT NOT NULL,
+                    PRIMARY KEY (request_url, requested_timestamp),
+                    UNIQUE (relative_path)
+                )
+                """
+            )
+
+    def _connect(self):
+        connection = sqlite3.connect(self.database, timeout=30)
+        connection.row_factory = sqlite3.Row
+        return connection
+
+    def get(self, request_url, requested_timestamp):
+        """Return a cached response, or None when it is absent or incomplete."""
+        with self._connect() as connection:
+            row = connection.execute(
+                """SELECT * FROM responses
+                   WHERE request_url = ? AND requested_timestamp = ?""",
+                (request_url, requested_timestamp),
+            ).fetchone()
+            if row is None:
+                return None
+            body_path = self.root.joinpath(*row["relative_path"].split("/"))
+            try:
+                body = body_path.read_bytes()
+            except OSError:
+                connection.execute(
+                    """DELETE FROM responses
+                       WHERE request_url = ? AND requested_timestamp = ?""",
+                    (request_url, requested_timestamp),
+                )
+                return None
+            return CacheEntry(
+                status=row["status"],
+                headers=json.loads(row["headers"]),
+                body=body,
+                archive_url=row["archive_url"],
+                capture_timestamp=row["capture_timestamp"],
+            )
+
+    def put(
+        self,
+        request_url,
+        requested_timestamp,
+        capture_timestamp,
+        status,
+        headers,
+        body,
+        archive_url,
+    ):
+        """Persist a response body and its lookup metadata."""
+        relative_path = cache_location(request_url, capture_timestamp)
+        body_path = self.root.joinpath(*relative_path.split("/"))
+        body_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=body_path.parent, delete=False) as stream:
+            temp_path = Path(stream.name)
+            stream.write(body)
+        try:
+            os.replace(temp_path, body_path)
+        finally:
+            temp_path.unlink(missing_ok=True)
+
+        with self._connect() as connection:
+            connection.execute(
+                """INSERT INTO responses (
+                       request_url, requested_timestamp, capture_timestamp,
+                       relative_path, status, headers, archive_url
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                   ON CONFLICT (request_url, requested_timestamp) DO UPDATE SET
+                       capture_timestamp = excluded.capture_timestamp,
+                       relative_path = excluded.relative_path,
+                       status = excluded.status,
+                       headers = excluded.headers,
+                       archive_url = excluded.archive_url""",
+                (
+                    request_url,
+                    requested_timestamp,
+                    capture_timestamp,
+                    relative_path,
+                    status,
+                    json.dumps(headers, separators=(",", ":")),
+                    archive_url,
+                ),
+            )
