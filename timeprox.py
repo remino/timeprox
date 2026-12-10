@@ -8,6 +8,7 @@ import os
 import re
 from urllib.parse import urlsplit
 
+from cache import ResponseCache, resolve_cache_dir
 from wayback import WaybackClient, WaybackSession
 from wayback.exceptions import NoMementoError, MementoPlaybackError, RateLimitError
 
@@ -95,9 +96,20 @@ def format_date():
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
+def capture_timestamp(archive_url):
+    """Extract the capture timestamp from a Wayback replay URL."""
+    match = re.search(r"/web/(\d{1,14})(?:[a-z]{2}_)?/", urlsplit(archive_url).path, re.I)
+    return match.group(1) if match else None
+
+
 def parse_args(argv=None, environ=None):
     parser = argparse.ArgumentParser(description="HTTP proxy to the Wayback Machine")
     parser.add_argument("-p", "--port", type=int, help="port to listen on (default: 3000)")
+    parser.add_argument(
+        "-c",
+        "--cache-dir",
+        help="cache directory (default: XDG cache directory)",
+    )
     parser.add_argument(
         "-t",
         "--timestamp",
@@ -117,6 +129,7 @@ def parse_args(argv=None, environ=None):
 
     if args.timestamp is None:
         args.timestamp = environ.get("TIMESTAMP", DEFAULT_TIMESTAMP)
+    args.cache_dir = resolve_cache_dir(args.cache_dir, environ)
     return args
 
 
@@ -136,9 +149,37 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
     protocol_version = "HTTP/1.0"
     timestamp = DEFAULT_TIMESTAMP
+    cache = None
+
+    def send_memento_response(self, status, headers, body, memento_url, request_url):
+        self.send_response(status)
+        for name, value in headers.items():
+            self.send_header(name, value)
+        self.send_header("X-timeprox-archive-url", memento_url)
+        self.send_header("X-timeprox-request-time", format_date())
+        self.send_header("X-timeprox-request-url", request_url)
+        self.end_headers()
+        self.wfile.write(body)
 
     def do_GET(self):
         request_url = self.path
+        if self.cache is not None:
+            try:
+                cached = self.cache.get(request_url, self.timestamp)
+            except Exception as error:
+                print(f"{PROXY_NAME}: cache read failed: {error}")
+                cached = None
+            if cached is not None:
+                print(f"[{format_date()}] {request_url} => {cached.archive_url} [cache]")
+                self.send_memento_response(
+                    cached.status,
+                    cached.headers,
+                    cached.body,
+                    cached.archive_url,
+                    request_url,
+                )
+                return
+
         user_agent = self.headers.get("User-Agent", DEFAULT_USER_AGENT)
         target = prepare_memento_url(
             archive_url(request_url, self.timestamp)
@@ -158,15 +199,28 @@ class ProxyHandler(BaseHTTPRequestHandler):
                             body.decode(memento.encoding or "utf-8", errors="replace")
                         ).encode("utf-8")
 
+                    memento_url = memento.memento_url
+                    headers = response_headers(memento.headers)
+                    if self.cache is not None:
+                        timestamp = capture_timestamp(memento_url)
+                        if timestamp:
+                            try:
+                                self.cache.put(
+                                    request_url,
+                                    self.timestamp,
+                                    timestamp,
+                                    memento.status_code,
+                                    headers,
+                                    body,
+                                    memento_url,
+                                )
+                            except Exception as error:
+                                print(f"{PROXY_NAME}: cache write failed: {error}")
+
                     response_started = True
-                    self.send_response(memento.status_code)
-                    for name, value in response_headers(memento.headers).items():
-                        self.send_header(name, value)
-                    self.send_header("X-timeprox-archive-url", memento.memento_url)
-                    self.send_header("X-timeprox-request-time", format_date())
-                    self.send_header("X-timeprox-request-url", request_url)
-                    self.end_headers()
-                    self.wfile.write(body)
+                    self.send_memento_response(
+                        memento.status_code, headers, body, memento_url, request_url
+                    )
         except (NoMementoError, MementoPlaybackError):
             if response_started:
                 self.close_connection = True
@@ -196,8 +250,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
 def main(argv=None):
     args = parse_args(argv)
     ProxyHandler.timestamp = args.timestamp
+    ProxyHandler.cache = ResponseCache(args.cache_dir)
     server = ThreadingHTTPServer(("", args.port), ProxyHandler)
     print(f"HTTP Proxy: http://localhost:{args.port}")
+    print(f"Cache: {args.cache_dir}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -14,4 +14,4 @@ dependencies = ["wayback>=0.5.1"]
 timeprox = "timeprox:main"
 
 [tool.setuptools]
-py-modules = ["timeprox"]
+py-modules = ["cache", "timeprox"]

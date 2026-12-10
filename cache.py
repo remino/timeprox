@@ -1,5 +1,6 @@
 """Filesystem response cache with SQLite lookup metadata."""
 
+from contextlib import contextmanager
 from dataclasses import dataclass
 import hashlib
 import json
@@ -8,7 +9,7 @@ from pathlib import Path
 import re
 import sqlite3
 import tempfile
-from urllib.parse import quote, unquote, urlsplit
+from urllib.parse import quote, unquote, urlsplit, urlunsplit
 
 
 DATABASE_NAME = "timeprox.sqlite3"
@@ -73,6 +74,19 @@ def _url_parts(request_url):
     return parsed, scheme, host, effective_port, host_component
 
 
+def _canonical_request_url(request_url):
+    """Normalize host casing and explicit default ports for cache lookups."""
+    parsed, scheme, host, effective_port, _host_component = _url_parts(request_url)
+    host = f"[{host}]" if ":" in host else host
+    authority = f"{host}:{effective_port}" if effective_port else host
+    if "@" in parsed.netloc:
+        authority = f"{parsed.netloc.rsplit('@', 1)[0]}@{authority}"
+    canonical = urlunsplit((scheme, authority, parsed.path, parsed.query, ""))
+    if "?" in request_url.split("#", 1)[0] and not parsed.query:
+        canonical += "?"
+    return canonical
+
+
 def cache_location(request_url, capture_timestamp):
     """Return a safe relative body path using the readable/hash layout."""
     if not re.fullmatch(r"\d{1,14}", str(capture_timestamp)):
@@ -122,7 +136,7 @@ class ResponseCache:
         self.root = Path(root).expanduser()
         self.database = self.root / DATABASE_NAME
         self.root.mkdir(parents=True, exist_ok=True)
-        with self._connect() as connection:
+        with self._database() as connection:
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS responses (
@@ -133,8 +147,7 @@ class ResponseCache:
                     status INTEGER NOT NULL,
                     headers TEXT NOT NULL,
                     archive_url TEXT NOT NULL,
-                    PRIMARY KEY (request_url, requested_timestamp),
-                    UNIQUE (relative_path)
+                    PRIMARY KEY (request_url, requested_timestamp)
                 )
                 """
             )
@@ -144,9 +157,19 @@ class ResponseCache:
         connection.row_factory = sqlite3.Row
         return connection
 
+    @contextmanager
+    def _database(self):
+        connection = self._connect()
+        try:
+            with connection:
+                yield connection
+        finally:
+            connection.close()
+
     def get(self, request_url, requested_timestamp):
         """Return a cached response, or None when it is absent or incomplete."""
-        with self._connect() as connection:
+        request_url = _canonical_request_url(request_url)
+        with self._database() as connection:
             row = connection.execute(
                 """SELECT * FROM responses
                    WHERE request_url = ? AND requested_timestamp = ?""",
@@ -184,6 +207,7 @@ class ResponseCache:
     ):
         """Persist a response body and its lookup metadata."""
         relative_path = cache_location(request_url, capture_timestamp)
+        request_url = _canonical_request_url(request_url)
         body_path = self.root.joinpath(*relative_path.split("/"))
         body_path.parent.mkdir(parents=True, exist_ok=True)
         with tempfile.NamedTemporaryFile(dir=body_path.parent, delete=False) as stream:
@@ -194,7 +218,7 @@ class ResponseCache:
         finally:
             temp_path.unlink(missing_ok=True)
 
-        with self._connect() as connection:
+        with self._database() as connection:
             connection.execute(
                 """INSERT INTO responses (
                        request_url, requested_timestamp, capture_timestamp,

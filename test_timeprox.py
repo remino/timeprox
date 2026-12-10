@@ -1,3 +1,4 @@
+import tempfile
 import unittest
 from contextlib import redirect_stdout
 from datetime import timedelta
@@ -6,10 +7,12 @@ from unittest.mock import patch
 
 from wayback.exceptions import NoMementoError, RateLimitError
 
+from cache import ResponseCache
 from timeprox import (
     ProxyHandler,
     TIME_FALLBACK,
     archive_url,
+    capture_timestamp,
     filter_text,
     parse_args,
     prepare_memento_url,
@@ -18,6 +21,12 @@ from timeprox import (
 
 
 class ArchiveUrlTests(unittest.TestCase):
+    def test_capture_timestamp_comes_from_returned_memento_url(self):
+        self.assertEqual(
+            capture_timestamp("https://web.archive.org/web/20000101id_/http://example.com/"),
+            "20000101",
+        )
+
     def test_default_timestamp_uses_fallback(self):
         self.assertEqual(
             archive_url("http://example.com/"),
@@ -67,18 +76,33 @@ class ArgumentTests(unittest.TestCase):
 
     def test_environment_values(self):
         args = parse_args(
-            [], environ={"PORT": "8080", "TIMESTAMP": "2000"}
+            [],
+            environ={
+                "PORT": "8080",
+                "TIMESTAMP": "2000",
+                "XDG_CACHE_HOME": "/tmp/cache",
+            },
         )
         self.assertEqual(args.port, 8080)
         self.assertEqual(args.timestamp, "2000")
+        self.assertEqual(str(args.cache_dir), "/tmp/cache/timeprox")
 
     def test_cli_arguments_override_environment(self):
         args = parse_args(
-            ["-p", "9000", "-t", "20000101"],
-            environ={"PORT": "8080", "TIMESTAMP": "1999"},
+            ["-p", "9000", "-t", "20000101", "-c", "/tmp/cli-cache"],
+            environ={
+                "PORT": "8080",
+                "TIMESTAMP": "1999",
+                "TIMEPROX_CACHE_DIR": "/tmp/env-cache",
+            },
         )
         self.assertEqual(args.port, 9000)
         self.assertEqual(args.timestamp, "20000101")
+        self.assertEqual(str(args.cache_dir), "/tmp/cli-cache")
+
+    def test_cache_environment_variable_is_used(self):
+        args = parse_args([], environ={"TIMEPROX_CACHE_DIR": "/tmp/env-cache"})
+        self.assertEqual(str(args.cache_dir), "/tmp/env-cache")
 
     def test_old_environment_variable_names_are_ignored(self):
         args = parse_args(
@@ -125,6 +149,7 @@ class ProxyTests(unittest.TestCase):
         request_url="http://example.com/",
         user_agent=None,
         timestamp="",
+        cache=None,
     ):
         client_options = []
         session_user_agents = []
@@ -154,6 +179,7 @@ class ProxyTests(unittest.TestCase):
         handler = object.__new__(ProxyHandler)
         handler.path = request_url
         handler.timestamp = timestamp
+        handler.cache = cache
 
         class Headers:
             def get(self, name, default=None):
@@ -184,9 +210,9 @@ class ProxyTests(unittest.TestCase):
                     (value for key, value in headers.items() if key.lower() == name.lower()), None
                 ),
             })()
-            response.client_options = client_options[-1]
-            response.user_agent = session_user_agents[-1]
-            response.target = client_urls[-1]
+            response.client_options = client_options[-1] if client_options else None
+            response.user_agent = session_user_agents[-1] if session_user_agents else None
+            response.target = client_urls[-1] if client_urls else None
             return response, body
         finally:
             handler.wfile.close()
@@ -243,6 +269,24 @@ class ProxyTests(unittest.TestCase):
         )
         self.assertEqual(response.status, 200)
         self.assertEqual(body, binary)
+
+    def test_successful_response_is_cached_and_served_without_wayback_fetch(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache = ResponseCache(directory)
+            memento = self.make_memento()
+            first, first_body = self.request(memento=memento, cache=cache)
+            second, second_body = self.request(cache=cache)
+        self.assertEqual(first.status, 200)
+        self.assertEqual(second.status, 200)
+        self.assertEqual(second_body, first_body)
+        self.assertEqual(second.getheader("X-timeprox-archive-url"), memento.memento_url)
+        self.assertIsNone(second.target)
+
+    def test_rate_limit_is_not_cached(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache = ResponseCache(directory)
+            self.request(error=RateLimitError(None, 15), cache=cache)
+            self.assertIsNone(cache.get("http://example.com/", ""))
 
     def test_upstream_failure_returns_proxy_502(self):
         response, body = self.request(error=RuntimeError("offline"))

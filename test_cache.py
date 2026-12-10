@@ -43,9 +43,10 @@ class CacheLocationTests(unittest.TestCase):
         self.assertIn("/hash/", uppercase)
 
     def test_long_utf8_path_uses_hash(self):
-        url = "http://example.com/" + ("a" * 128) + ".html"
-        result = cache_location(url, TIMESTAMP)
-        self.assertIn(f"{TIMESTAMP}/hash/", result)
+        at_limit = "http://example.com/" + ("a" * 96)
+        over_limit = "http://example.com/" + ("a" * 97)
+        self.assertNotIn("/hash/", cache_location(at_limit, TIMESTAMP))
+        self.assertIn(f"{TIMESTAMP}/hash/", cache_location(over_limit, TIMESTAMP))
 
     def test_hash_includes_timestamp_scheme_host_and_port(self):
         baseline = cache_location("http://example.com/file.html?q=x", TIMESTAMP)
@@ -54,8 +55,9 @@ class CacheLocationTests(unittest.TestCase):
             cache_location("http://example.com:8080/file.html?q=x", TIMESTAMP),
             cache_location("http://other.example/file.html?q=x", TIMESTAMP),
             cache_location("http://example.com/file.html?q=x", "20000102"),
+            cache_location("http://example.com/other.html?q=x", TIMESTAMP),
         )
-        self.assertEqual(len(set((baseline, *variants))), 5)
+        self.assertEqual(len(set((baseline, *variants))), 6)
         digest = baseline.split("/")[4]
         self.assertRegex(digest, r"^[0-9a-f]{64}$")
 
@@ -82,6 +84,23 @@ class CacheLocationTests(unittest.TestCase):
 
 
 class ResponseCacheTests(unittest.TestCase):
+    def test_cache_lookup_normalizes_host_case_and_default_port(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache = ResponseCache(directory)
+            cache.put(
+                "http://Example.COM:80/file.html",
+                "",
+                TIMESTAMP,
+                200,
+                {},
+                b"saved page",
+                "archive",
+            )
+            self.assertEqual(
+                cache.get("http://example.com/file.html", "").body,
+                b"saved page",
+            )
+
     def test_round_trip_response_and_separate_requested_timestamps(self):
         with tempfile.TemporaryDirectory() as directory:
             cache = ResponseCache(directory)
@@ -101,6 +120,28 @@ class ResponseCacheTests(unittest.TestCase):
             self.assertEqual(entry.capture_timestamp, TIMESTAMP)
             self.assertEqual(entry.headers, {"Content-Type": "text/html"})
             self.assertIsNone(cache.get("http://example.com/", "2000"))
+
+    def test_requested_timestamps_can_share_one_capture_body_path(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache = ResponseCache(directory)
+            for requested_timestamp in ("1999", "2000"):
+                cache.put(
+                    "http://example.com/file.html",
+                    requested_timestamp,
+                    TIMESTAMP,
+                    200,
+                    {},
+                    b"same captured page",
+                    "archive",
+                )
+            self.assertEqual(
+                cache.get("http://example.com/file.html", "1999").body,
+                b"same captured page",
+            )
+            self.assertEqual(
+                cache.get("http://example.com/file.html", "2000").body,
+                b"same captured page",
+            )
 
     def test_missing_body_removes_stale_lookup(self):
         with tempfile.TemporaryDirectory() as directory:

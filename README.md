@@ -26,20 +26,24 @@ python timeprox.py
 
 The `timeprox` command is also installed in your Python environment's scripts directory. The HTTP proxy listens on port 3000 by default. Set your retro browser to use the proxy, then browse the Web as usual. Now you're not only surfing, you're [_retrosurfing!_](https://remino.net/retrosurfing/)
 
-Use `-p` / `--port` to choose the listening port and `-t` / `--timestamp` to set a Wayback timestamp or prefix. Use `-h` / `--help` to see all options. For example:
+Use `-p` / `--port` to choose the listening port, `-t` / `--timestamp` to set a Wayback timestamp or prefix, and `-c` / `--cache-dir` to choose the cache directory. Use `-h` / `--help` to see all options. For example:
 
 ```sh
-python timeprox.py -p 8080 -t 20000101
+python timeprox.py -p 8080 -t 20000101 -c ~/.cache/timeprox
 ```
 
-The equivalent environment variables are `PORT` and `TIMESTAMP`. Command-line options take priority over environment variables; omitted settings use the defaults. By default, Timeprox uses the Wayback timestamp `19980614065737` (June 14, 1998).
+The equivalent environment variables are `PORT`, `TIMESTAMP`, and `TIMEPROX_CACHE_DIR`. Command-line options take priority over environment variables; omitted settings use the defaults. By default, Timeprox uses the Wayback timestamp `19980614065737` (June 14, 1998) and stores its cache in `$XDG_CACHE_HOME/timeprox` or `~/.cache/timeprox` when `XDG_CACHE_HOME` is not set.
+
+Timeprox stores response bodies in files and indexes them in a SQLite database under the cache directory. The cache can be deleted at any time; missing cache entries are fetched again from Wayback.
 
 Timeprox uses the [`wayback` Python package](https://github.com/edgi-govdata-archiving/wayback) to load Wayback captures.
 
 ## Docker
 
 ```sh
-docker run --rm -p 3000:3000 remino/timeprox
+docker run --rm -p 3000:3000 \
+  -v timeprox-cache:/root/.cache/timeprox \
+  remino/timeprox
 ```
 
 The proxy server uses port 3000 by default. Configure the browser to use the host's port 3000.
