@@ -1,0 +1,165 @@
+#!/usr/bin/env python3
+"""HTTP proxy that serves pages through the Internet Archive Wayback Machine."""
+
+from datetime import datetime
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import os
+import re
+from urllib.parse import urlsplit
+
+from wayback import WaybackClient
+from wayback.exceptions import NoMementoError, MementoPlaybackError, RateLimitError
+
+
+PORT = int(os.environ.get("PORT", "3000"))
+ARCHIVE_TIME = os.environ.get("ARCHIVE_TIME", "")
+PROXY_NAME = "timeprox"
+VERSION = "0.6.0"
+TIME_FALLBACK = "19980614065737"
+DEFAULT_USER_AGENT = (
+    f"{PROXY_NAME}/{VERSION} (Python; https://github.com/remino/timeprox)"
+)
+TEXT_TYPES = ("text/html", "text/plain")
+HOP_BY_HOP_HEADERS = {
+    "connection",
+    "content-encoding",
+    "content-length",
+    "keep-alive",
+    "link",
+    "proxy-authenticate",
+    "proxy-authorization",
+    "te",
+    "trailers",
+    "transfer-encoding",
+    "upgrade",
+}
+
+
+def archive_url(request_url, archive_time=ARCHIVE_TIME):
+    """Map an absolute browser URL to the corresponding Wayback URL."""
+    parsed = urlsplit(request_url)
+    if re.match(r"^/web/\d+(?:[a-z]{2}_)?/", parsed.path, flags=re.I):
+        return f"https://web.archive.org{parsed.path}"
+    timestamp = archive_time + TIME_FALLBACK[len(archive_time) :]
+    return f"https://web.archive.org/web/{timestamp}/{request_url}"
+
+
+def filter_text(body):
+    """Remove Wayback's banner and rewrite links for old HTTP-only browsers."""
+    body = re.sub(r"https://web\.archive\.org/", "http://web.archive.org/", body, flags=re.I)
+    body = re.sub(r"(https?://web\.archive\.org)?/web/\d+(?:/|fw_/)", "", body)
+    body = re.sub(r"^[\s\t\r\n]+<", "<", body, count=1, flags=re.I)
+    body = re.sub(
+        r"(<(?:head|html)[^>]*>).*?<!-- End Wayback Rewrite JS Include -->",
+        r"\1",
+        body,
+        count=1,
+        flags=re.I | re.S,
+    )
+    return body
+
+
+def response_headers(headers):
+    """Return archived headers after removing proxy and connection metadata."""
+    connection_headers = {
+        name.strip().lower()
+        for name in headers.get("Connection", "").split(",")
+    }
+    forwarded = {}
+    for name, value in headers.items():
+        lower_name = name.lower()
+        response_name = re.sub(r"^x-archive-orig-", "", name, flags=re.I)
+        if lower_name in HOP_BY_HOP_HEADERS or response_name.lower() in HOP_BY_HOP_HEADERS:
+            continue
+        if lower_name in connection_headers or response_name.lower() in connection_headers:
+            continue
+        if re.match(r"^x-archive-(?!orig)", name, flags=re.I):
+            continue
+        forwarded[response_name] = value
+    return forwarded
+
+
+def format_date():
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def send_text_response(handler, status, text, retry_after=None):
+    body = text.encode()
+    handler.send_response(status)
+    handler.send_header("Content-Type", "text/plain; charset=utf-8")
+    handler.send_header("Content-Length", str(len(body)))
+    if retry_after:
+        handler.send_header("Retry-After", str(retry_after))
+    handler.end_headers()
+    handler.wfile.write(body)
+
+
+class ProxyHandler(BaseHTTPRequestHandler):
+    """Fetch and relay archived responses to browser clients."""
+
+    protocol_version = "HTTP/1.0"
+
+    def do_GET(self):
+        request_url = self.path
+        user_agent = self.headers.get("User-Agent", DEFAULT_USER_AGENT)
+        target = archive_url(request_url)
+        response_started = False
+        try:
+            with WaybackClient(user_agent=user_agent) as client:
+                with client.get_memento(target) as memento:
+                    print(f"[{format_date()}] {request_url} => {memento.memento_url}")
+                    body = memento.content
+                    content_type = memento.headers.get("Content-Type", "")
+                    if content_type.lower().startswith(TEXT_TYPES):
+                        body = filter_text(
+                            body.decode(memento.encoding or "utf-8", errors="replace")
+                        ).encode("utf-8")
+
+                    response_started = True
+                    self.send_response(memento.status_code)
+                    for name, value in response_headers(memento.headers).items():
+                        self.send_header(name, value)
+                    self.send_header("X-timeprox-archive-url", memento.memento_url)
+                    self.send_header("X-timeprox-request-time", format_date())
+                    self.send_header("X-timeprox-request-url", request_url)
+                    self.end_headers()
+                    self.wfile.write(body)
+        except (NoMementoError, MementoPlaybackError):
+            if response_started:
+                self.close_connection = True
+                return
+            send_text_response(self, 404, f"{PROXY_NAME}: Not Found")
+        except RateLimitError as error:
+            if response_started:
+                self.close_connection = True
+                return
+            send_text_response(
+                self,
+                429,
+                f"{PROXY_NAME}: Wayback rate limit exceeded",
+                error.retry_after,
+            )
+        except Exception as error:  # upstream and transport errors become a proxy gateway error
+            print(error)
+            if response_started:
+                self.close_connection = True
+                return
+            send_text_response(self, 502, f"{PROXY_NAME}: Bad Gateway")
+
+    def log_message(self, _format, *_args):
+        return
+
+
+def main():
+    server = ThreadingHTTPServer(("", PORT), ProxyHandler)
+    print(f"HTTP Proxy: http://localhost:{PORT}")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+
+
+if __name__ == "__main__":
+    main()

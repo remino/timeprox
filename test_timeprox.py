@@ -1,0 +1,149 @@
+import unittest
+from io import BytesIO
+from unittest.mock import patch
+
+from wayback.exceptions import NoMementoError, RateLimitError
+
+from timeprox import (
+    ProxyHandler,
+    TIME_FALLBACK,
+    archive_url,
+    filter_text,
+    response_headers,
+)
+
+
+class ArchiveUrlTests(unittest.TestCase):
+    def test_default_timestamp_uses_fallback(self):
+        self.assertEqual(
+            archive_url("http://example.com/"),
+            f"https://web.archive.org/web/{TIME_FALLBACK}/http://example.com/",
+        )
+
+    def test_configured_timestamp_is_padded_from_fallback(self):
+        self.assertEqual(
+            archive_url("http://example.com/", "2001"),
+            "https://web.archive.org/web/20010614065737/http://example.com/",
+        )
+
+    def test_replay_url_is_passed_through(self):
+        self.assertEqual(
+            archive_url("http://example.com/web/20001231000000id_/http://example.org/"),
+            "https://web.archive.org/web/20001231000000id_/http://example.org/",
+        )
+
+
+class ResponseTests(unittest.TestCase):
+    def test_text_rewriting(self):
+        text = (
+            "\n<html><head><script>banner</script>"
+            "<!-- End Wayback Rewrite JS Include --></head>"
+            '<a href="https://web.archive.org/web/20000101/http://example.org/">x</a>'
+        )
+        result = filter_text(text)
+        self.assertNotIn("banner", result)
+        self.assertIn('href="http://example.org/"', result)
+
+    def test_hop_by_hop_and_archive_headers_are_removed(self):
+        result = response_headers(
+            {
+                "Content-Type": "text/html",
+                "Content-Length": "10",
+                "X-Archive-Orig-ETag": "abc",
+                "X-Archive-Warc-Target-URI": "http://example.org/",
+            }
+        )
+        self.assertEqual(result, {"Content-Type": "text/html", "ETag": "abc"})
+
+
+class ProxyTests(unittest.TestCase):
+    def request(self, memento=None, error=None):
+        class FakeClient:
+            def __init__(self, **_kwargs):
+                pass
+
+            def __enter__(self):
+                return self
+
+            def __exit__(self, *_args):
+                return False
+
+            def get_memento(self, _url):
+                if error:
+                    raise error
+                return memento
+
+        handler = object.__new__(ProxyHandler)
+        handler.path = "http://example.com/"
+        handler.headers = type("Headers", (), {"get": lambda self, _name, default=None: default})()
+        handler.wfile = BytesIO()
+        handler.request_version = "HTTP/1.0"
+        handler.requestline = "GET http://example.com/ HTTP/1.0"
+        handler.command = "GET"
+        handler.close_connection = False
+        handler._headers_buffer = []
+        try:
+            with patch("timeprox.WaybackClient", FakeClient):
+                handler.do_GET()
+            raw = handler.wfile.getvalue()
+            header, body = raw.split(b"\r\n\r\n", 1)
+            status = int(header.split(b"\r\n", 1)[0].split()[1])
+            headers = dict(
+                line.decode().split(": ", 1)
+                for line in header.split(b"\r\n")[1:]
+            )
+            return type("Response", (), {
+                "status": status,
+                "getheader": lambda self, name: next(
+                    (value for key, value in headers.items() if key.lower() == name.lower()), None
+                ),
+            })(), body
+        finally:
+            handler.wfile.close()
+
+    def test_text_response_is_rewritten_and_diagnostic_headers_are_added(self):
+        response, body = self.request(memento=self.make_memento())
+        self.assertEqual(response.status, 200)
+        self.assertNotIn(b"toolbar", body)
+        self.assertEqual(response.getheader("X-timeprox-request-url"), "http://example.com/")
+        self.assertEqual(response.getheader("Content-Type"), "text/html; charset=windows-1252")
+
+    @staticmethod
+    def make_memento(content_type="text/html; charset=windows-1252", content=None):
+        return type("FakeMemento", (), {
+            "status_code": 200,
+            "headers": {"Content-Type": content_type},
+            "encoding": "windows-1252",
+            "content": content or b"<html><head>toolbar<!-- End Wayback Rewrite JS Include --></head><body>ok</body></html>",
+            "memento_url": "https://web.archive.org/web/19980614id_/http://example.com/",
+            "__enter__": lambda self: self,
+            "__exit__": lambda self, *_args: False,
+        })()
+
+    def test_missing_memento_returns_proxy_404(self):
+        response, body = self.request(error=NoMementoError())
+        self.assertEqual(response.status, 404)
+        self.assertEqual(body, b"timeprox: Not Found")
+
+    def test_wayback_rate_limit_is_forwarded_as_429(self):
+        response, body = self.request(error=RateLimitError(None, 15))
+        self.assertEqual(response.status, 429)
+        self.assertEqual(response.getheader("Retry-After"), "15")
+        self.assertEqual(body, b"timeprox: Wayback rate limit exceeded")
+
+    def test_binary_response_is_forwarded_unchanged(self):
+        binary = b"\x00\x89GIF\xff"
+        response, body = self.request(
+            memento=self.make_memento("image/gif", binary)
+        )
+        self.assertEqual(response.status, 200)
+        self.assertEqual(body, binary)
+
+    def test_upstream_failure_returns_proxy_502(self):
+        response, body = self.request(error=RuntimeError("offline"))
+        self.assertEqual(response.status, 502)
+        self.assertEqual(body, b"timeprox: Bad Gateway")
+
+
+if __name__ == "__main__":
+    unittest.main()
