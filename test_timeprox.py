@@ -1,4 +1,5 @@
 import unittest
+from datetime import timedelta
 from io import BytesIO
 from unittest.mock import patch
 
@@ -68,10 +69,23 @@ class ResponseTests(unittest.TestCase):
 
 
 class ProxyTests(unittest.TestCase):
-    def request(self, memento=None, error=None):
+    def request(
+        self,
+        memento=None,
+        error=None,
+        request_url="http://example.com/",
+        user_agent=None,
+    ):
+        client_options = []
+        session_user_agents = []
+
+        class FakeSession:
+            def __init__(self, user_agent):
+                self.headers = {"User-Agent": user_agent}
+
         class FakeClient:
-            def __init__(self, **_kwargs):
-                pass
+            def __init__(self, session):
+                session_user_agents.append(session.headers["User-Agent"])
 
             def __enter__(self):
                 return self
@@ -79,22 +93,30 @@ class ProxyTests(unittest.TestCase):
             def __exit__(self, *_args):
                 return False
 
-            def get_memento(self, _url, **_kwargs):
+            def get_memento(self, _url, **kwargs):
+                client_options.append(kwargs)
                 if error:
                     raise error
                 return memento
 
         handler = object.__new__(ProxyHandler)
-        handler.path = "http://example.com/"
-        handler.headers = type("Headers", (), {"get": lambda self, _name, default=None: default})()
+        handler.path = request_url
+
+        class Headers:
+            def get(self, name, default=None):
+                return user_agent if name == "User-Agent" and user_agent else default
+
+        handler.headers = Headers()
         handler.wfile = BytesIO()
         handler.request_version = "HTTP/1.0"
-        handler.requestline = "GET http://example.com/ HTTP/1.0"
+        handler.requestline = f"GET {handler.path} HTTP/1.0"
         handler.command = "GET"
         handler.close_connection = False
         handler._headers_buffer = []
         try:
-            with patch("timeprox.WaybackClient", FakeClient):
+            with patch("timeprox.WaybackSession", FakeSession), patch(
+                "timeprox.WaybackClient", FakeClient
+            ):
                 handler.do_GET()
             raw = handler.wfile.getvalue()
             header, body = raw.split(b"\r\n\r\n", 1)
@@ -103,12 +125,15 @@ class ProxyTests(unittest.TestCase):
                 line.decode().split(": ", 1)
                 for line in header.split(b"\r\n")[1:]
             )
-            return type("Response", (), {
+            response = type("Response", (), {
                 "status": status,
                 "getheader": lambda self, name: next(
                     (value for key, value in headers.items() if key.lower() == name.lower()), None
                 ),
-            })(), body
+            })()
+            response.client_options = client_options[-1]
+            response.user_agent = session_user_agents[-1]
+            return response, body
         finally:
             handler.wfile.close()
 
@@ -118,6 +143,16 @@ class ProxyTests(unittest.TestCase):
         self.assertNotIn(b"toolbar", body)
         self.assertEqual(response.getheader("X-timeprox-request-url"), "http://example.com/")
         self.assertEqual(response.getheader("Content-Type"), "text/html; charset=windows-1252")
+
+    def test_abbreviated_url_uses_nearest_capture_and_forwards_user_agent(self):
+        response, _body = self.request(
+            memento=self.make_memento(),
+            request_url="http://web.archive.org/web/20000101id_/http://www.yahoo.com/",
+            user_agent="RetroBrowser/1.0",
+        )
+        self.assertFalse(response.client_options["exact"])
+        self.assertEqual(response.client_options["target_window"], timedelta.max)
+        self.assertEqual(response.user_agent, "RetroBrowser/1.0")
 
     @staticmethod
     def make_memento(content_type="text/html; charset=windows-1252", content=None):

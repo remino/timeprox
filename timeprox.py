@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 """HTTP proxy that serves pages through the Internet Archive Wayback Machine."""
 
-from datetime import datetime
+from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 import re
 from urllib.parse import urlsplit
 
-from wayback import WaybackClient
+from wayback import WaybackClient, WaybackSession
 from wayback.exceptions import NoMementoError, MementoPlaybackError, RateLimitError
 
 
@@ -115,8 +115,12 @@ class ProxyHandler(BaseHTTPRequestHandler):
         target, exact = prepare_memento_url(archive_url(request_url))
         response_started = False
         try:
-            with WaybackClient(user_agent=user_agent) as client:
-                with client.get_memento(target, exact=exact) as memento:
+            session = WaybackSession(user_agent=user_agent)
+            with WaybackClient(session=session) as client:
+                memento_options = {"exact": exact}
+                if not exact:
+                    memento_options["target_window"] = timedelta.max
+                with client.get_memento(target, **memento_options) as memento:
                     print(f"[{format_date()}] {request_url} => {memento.memento_url}")
                     body = memento.content
                     content_type = memento.headers.get("Content-Type", "")
