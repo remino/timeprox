@@ -40,10 +40,7 @@ class ArchiveUrlTests(unittest.TestCase):
         url = "https://web.archive.org/web/20000101id_/http://www.yahoo.com/"
         self.assertEqual(
             prepare_memento_url(url),
-            (
-                "https://web.archive.org/web/20000101000000id_/http://www.yahoo.com/",
-                False,
-            ),
+            "https://web.archive.org/web/20000101000000id_/http://www.yahoo.com/",
         )
 
     def test_replay_query_string_is_preserved(self):
@@ -58,10 +55,7 @@ class ArchiveUrlTests(unittest.TestCase):
         )
         self.assertEqual(
             prepare_memento_url(target),
-            (
-                "https://web.archive.org/web/20000101000000id_/http://example.com/search?q=retro&lang=en",
-                False,
-            ),
+            "https://web.archive.org/web/20000101000000id_/http://example.com/search?q=retro&lang=en",
         )
 
 
@@ -130,9 +124,11 @@ class ProxyTests(unittest.TestCase):
         error=None,
         request_url="http://example.com/",
         user_agent=None,
+        timestamp="",
     ):
         client_options = []
         session_user_agents = []
+        client_urls = []
 
         class FakeSession:
             def __init__(self, user_agent):
@@ -148,14 +144,16 @@ class ProxyTests(unittest.TestCase):
             def __exit__(self, *_args):
                 return False
 
-            def get_memento(self, _url, **kwargs):
+            def get_memento(self, url, **kwargs):
                 client_options.append(kwargs)
+                client_urls.append(url)
                 if error:
                     raise error
                 return memento
 
         handler = object.__new__(ProxyHandler)
         handler.path = request_url
+        handler.timestamp = timestamp
 
         class Headers:
             def get(self, name, default=None):
@@ -188,6 +186,7 @@ class ProxyTests(unittest.TestCase):
             })()
             response.client_options = client_options[-1]
             response.user_agent = session_user_agents[-1]
+            response.target = client_urls[-1]
             return response, body
         finally:
             handler.wfile.close()
@@ -199,15 +198,20 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(response.getheader("X-timeprox-request-url"), "http://example.com/")
         self.assertEqual(response.getheader("Content-Type"), "text/html; charset=windows-1252")
 
-    def test_abbreviated_url_uses_nearest_capture_and_forwards_user_agent(self):
+    def test_configured_year_uses_nearest_capture_and_forwards_user_agent(self):
         response, _body = self.request(
             memento=self.make_memento(),
-            request_url="http://web.archive.org/web/20000101id_/http://www.yahoo.com/",
+            request_url="http://www.yahoo.com/",
             user_agent="RetroBrowser/1.0",
+            timestamp="1999",
         )
         self.assertFalse(response.client_options["exact"])
         self.assertEqual(response.client_options["target_window"], timedelta.max)
         self.assertEqual(response.user_agent, "RetroBrowser/1.0")
+        self.assertEqual(
+            response.target,
+            "https://web.archive.org/web/19990614065737/http://www.yahoo.com/",
+        )
 
     @staticmethod
     def make_memento(content_type="text/html; charset=windows-1252", content=None):

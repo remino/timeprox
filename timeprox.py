@@ -50,10 +50,10 @@ def prepare_memento_url(url):
     """Expand abbreviated capture dates for the Wayback client parser."""
     match = re.match(r"^(https://web\.archive\.org/web/)(\d{1,14})([a-z]{2}_)?/(.+)$", url, re.I)
     if not match or len(match.group(2)) == 14:
-        return url, True
+        return url
     prefix, timestamp, mode, original_url = match.groups()
     normalized = f"{prefix}{timestamp.ljust(14, '0')}{mode or ''}/{original_url}"
-    return normalized, False
+    return normalized
 
 
 def filter_text(body):
@@ -140,17 +140,16 @@ class ProxyHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         request_url = self.path
         user_agent = self.headers.get("User-Agent", DEFAULT_USER_AGENT)
-        target, exact = prepare_memento_url(
+        target = prepare_memento_url(
             archive_url(request_url, self.timestamp)
         )
         response_started = False
         try:
             session = WaybackSession(user_agent=user_agent)
             with WaybackClient(session=session) as client:
-                memento_options = {"exact": exact}
-                if not exact:
-                    memento_options["target_window"] = timedelta.max
-                with client.get_memento(target, **memento_options) as memento:
+                with client.get_memento(
+                    target, exact=False, target_window=timedelta.max
+                ) as memento:
                     print(f"[{format_date()}] {request_url} => {memento.memento_url}")
                     body = memento.content
                     content_type = memento.headers.get("Content-Type", "")
