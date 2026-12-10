@@ -71,16 +71,12 @@ class ArgumentTests(unittest.TestCase):
         self.assertEqual(args.port, 3000)
         self.assertEqual(args.timestamp, "")
 
-    def test_environment_values_and_legacy_archive_timestamp(self):
+    def test_environment_values(self):
         args = parse_args(
-            [], environ={"PORT": "8080", "ARCHIVE_TIMESTAMP": "2000"}
+            [], environ={"PORT": "8080", "TIMESTAMP": "2000"}
         )
         self.assertEqual(args.port, 8080)
         self.assertEqual(args.timestamp, "2000")
-
-    def test_old_archive_time_environment_variable_is_still_supported(self):
-        args = parse_args([], environ={"ARCHIVE_TIME": "1999"})
-        self.assertEqual(args.timestamp, "1999")
 
     def test_cli_arguments_override_environment(self):
         args = parse_args(
@@ -90,20 +86,11 @@ class ArgumentTests(unittest.TestCase):
         self.assertEqual(args.port, 9000)
         self.assertEqual(args.timestamp, "20000101")
 
-    def test_timestamp_environment_variable_overrides_legacy_names(self):
+    def test_old_environment_variable_names_are_ignored(self):
         args = parse_args(
-            [],
-            environ={
-                "TIMESTAMP": "2002",
-                "ARCHIVE_TIMESTAMP": "2001",
-                "ARCHIVE_TIME": "2000",
-            },
+            [], environ={"ARCHIVE_TIMESTAMP": "2001", "ARCHIVE_TIME": "2000"}
         )
-        self.assertEqual(args.timestamp, "2002")
-
-    def test_previous_long_option_is_still_supported(self):
-        args = parse_args(["--archive-timestamp", "2000"], environ={})
-        self.assertEqual(args.timestamp, "2000")
+        self.assertEqual(args.timestamp, "")
 
     def test_short_help_option_displays_usage(self):
         output = StringIO()

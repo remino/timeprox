@@ -32,7 +32,7 @@ Use `-p` / `--port` to choose the listening port and `-t` / `--timestamp` to set
 python timeprox.py -p 8080 -t 20000101
 ```
 
-The equivalent environment variables are `PORT` and `TIMESTAMP`. Command-line options take priority over environment variables; omitted settings use the defaults. `--archive-timestamp`, `ARCHIVE_TIMESTAMP`, and `ARCHIVE_TIME` remain supported as compatibility aliases. By default, Timeprox uses the Wayback timestamp `19980614065737` (June 14, 1998).
+The equivalent environment variables are `PORT` and `TIMESTAMP`. Command-line options take priority over environment variables; omitted settings use the defaults. By default, Timeprox uses the Wayback timestamp `19980614065737` (June 14, 1998).
 
 Timeprox uses the [`wayback` Python package](https://github.com/edgi-govdata-archiving/wayback) to load Wayback captures.
 

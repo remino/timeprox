@@ -101,7 +101,6 @@ def parse_args(argv=None, environ=None):
     parser.add_argument(
         "-t",
         "--timestamp",
-        "--archive-timestamp",
         dest="timestamp",
         help="Wayback timestamp or timestamp prefix (default: 19980614065737)",
     )
@@ -117,12 +116,7 @@ def parse_args(argv=None, environ=None):
         parser.error("PORT and --port must be between 0 and 65535")
 
     if args.timestamp is None:
-        args.timestamp = environ.get(
-            "TIMESTAMP",
-            environ.get(
-                "ARCHIVE_TIMESTAMP", environ.get("ARCHIVE_TIME", DEFAULT_TIMESTAMP)
-            ),
-        )
+        args.timestamp = environ.get("TIMESTAMP", DEFAULT_TIMESTAMP)
     return args
 
 
