@@ -8,6 +8,7 @@ const { decode, encode } = require('iconv-lite')
 const port = process.env.PORT || 3000
 const time = process.env.ARCHIVE_TIME || ''
 const proxyName = 'timeprox'
+const userAgent = `Timeprox/${require('./package.json').version} (Node.js ${process.version}; https://github.com/remino/timeprox)`
 const timeFallback = '19980614065737'
 
 process.on('uncaughtException', e => {
@@ -156,7 +157,7 @@ const serverError = (res, e) => {
 }
 
 const server = http.createServer((req, res) => {
-	fetch(arcUrl(req.url))
+	fetch(arcUrl(req.url), { headers: { 'user-agent': userAgent } })
 		.then(fetchRes => {
 			log(`${req.url} => ${fetchRes.url}`)
 			if (isFetchResTs404(fetchRes)) return notFound(res, fetchRes.url)
