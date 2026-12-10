@@ -13,7 +13,7 @@ from wayback.exceptions import NoMementoError, MementoPlaybackError, RateLimitEr
 
 
 DEFAULT_PORT = 3000
-DEFAULT_ARCHIVE_TIMESTAMP = ""
+DEFAULT_TIMESTAMP = ""
 PROXY_NAME = "timeprox"
 VERSION = "0.6.0"
 TIME_FALLBACK = "19980614065737"
@@ -36,14 +36,14 @@ HOP_BY_HOP_HEADERS = {
 }
 
 
-def archive_url(request_url, archive_timestamp=DEFAULT_ARCHIVE_TIMESTAMP):
+def archive_url(request_url, timestamp=DEFAULT_TIMESTAMP):
     """Map an absolute browser URL to the corresponding Wayback URL."""
     parsed = urlsplit(request_url)
     if re.match(r"^/web/\d+(?:[a-z]{2}_)?/", parsed.path, flags=re.I):
         query = f"?{parsed.query}" if parsed.query else ""
         return f"https://web.archive.org{parsed.path}{query}"
-    timestamp = archive_timestamp + TIME_FALLBACK[len(archive_timestamp) :]
-    return f"https://web.archive.org/web/{timestamp}/{request_url}"
+    capture_time = timestamp + TIME_FALLBACK[len(timestamp) :]
+    return f"https://web.archive.org/web/{capture_time}/{request_url}"
 
 
 def prepare_memento_url(url):
@@ -97,9 +97,12 @@ def format_date():
 
 def parse_args(argv=None, environ=None):
     parser = argparse.ArgumentParser(description="HTTP proxy to the Wayback Machine")
-    parser.add_argument("--port", type=int, help="port to listen on (default: 3000)")
+    parser.add_argument("-p", "--port", type=int, help="port to listen on (default: 3000)")
     parser.add_argument(
+        "-t",
+        "--timestamp",
         "--archive-timestamp",
+        dest="timestamp",
         help="Wayback timestamp or timestamp prefix (default: 19980614065737)",
     )
     args = parser.parse_args(argv)
@@ -113,9 +116,12 @@ def parse_args(argv=None, environ=None):
     if not 0 <= args.port <= 65535:
         parser.error("PORT and --port must be between 0 and 65535")
 
-    if args.archive_timestamp is None:
-        args.archive_timestamp = environ.get(
-            "ARCHIVE_TIMESTAMP", environ.get("ARCHIVE_TIME", DEFAULT_ARCHIVE_TIMESTAMP)
+    if args.timestamp is None:
+        args.timestamp = environ.get(
+            "TIMESTAMP",
+            environ.get(
+                "ARCHIVE_TIMESTAMP", environ.get("ARCHIVE_TIME", DEFAULT_TIMESTAMP)
+            ),
         )
     return args
 
@@ -135,13 +141,13 @@ class ProxyHandler(BaseHTTPRequestHandler):
     """Fetch and relay archived responses to browser clients."""
 
     protocol_version = "HTTP/1.0"
-    archive_timestamp = DEFAULT_ARCHIVE_TIMESTAMP
+    timestamp = DEFAULT_TIMESTAMP
 
     def do_GET(self):
         request_url = self.path
         user_agent = self.headers.get("User-Agent", DEFAULT_USER_AGENT)
         target, exact = prepare_memento_url(
-            archive_url(request_url, self.archive_timestamp)
+            archive_url(request_url, self.timestamp)
         )
         response_started = False
         try:
@@ -196,7 +202,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
 def main(argv=None):
     args = parse_args(argv)
-    ProxyHandler.archive_timestamp = args.archive_timestamp
+    ProxyHandler.timestamp = args.timestamp
     server = ThreadingHTTPServer(("", args.port), ProxyHandler)
     print(f"HTTP Proxy: http://localhost:{args.port}")
     try:

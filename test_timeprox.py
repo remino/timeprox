@@ -1,6 +1,7 @@
 import unittest
+from contextlib import redirect_stdout
 from datetime import timedelta
-from io import BytesIO
+from io import BytesIO, StringIO
 from unittest.mock import patch
 
 from wayback.exceptions import NoMementoError, RateLimitError
@@ -68,29 +69,48 @@ class ArgumentTests(unittest.TestCase):
     def test_defaults(self):
         args = parse_args([], environ={})
         self.assertEqual(args.port, 3000)
-        self.assertEqual(args.archive_timestamp, "")
+        self.assertEqual(args.timestamp, "")
 
-    def test_environment_values_and_legacy_archive_time(self):
+    def test_environment_values_and_legacy_archive_timestamp(self):
         args = parse_args(
-            [], environ={"PORT": "8080", "ARCHIVE_TIME": "2000"}
+            [], environ={"PORT": "8080", "ARCHIVE_TIMESTAMP": "2000"}
         )
         self.assertEqual(args.port, 8080)
-        self.assertEqual(args.archive_timestamp, "2000")
+        self.assertEqual(args.timestamp, "2000")
+
+    def test_old_archive_time_environment_variable_is_still_supported(self):
+        args = parse_args([], environ={"ARCHIVE_TIME": "1999"})
+        self.assertEqual(args.timestamp, "1999")
 
     def test_cli_arguments_override_environment(self):
         args = parse_args(
-            ["--port", "9000", "--archive-timestamp", "20000101"],
-            environ={"PORT": "8080", "ARCHIVE_TIMESTAMP": "1999"},
+            ["-p", "9000", "-t", "20000101"],
+            environ={"PORT": "8080", "TIMESTAMP": "1999"},
         )
         self.assertEqual(args.port, 9000)
-        self.assertEqual(args.archive_timestamp, "20000101")
+        self.assertEqual(args.timestamp, "20000101")
 
-    def test_new_archive_environment_variable_overrides_legacy_name(self):
+    def test_timestamp_environment_variable_overrides_legacy_names(self):
         args = parse_args(
             [],
-            environ={"ARCHIVE_TIMESTAMP": "2001", "ARCHIVE_TIME": "2000"},
+            environ={
+                "TIMESTAMP": "2002",
+                "ARCHIVE_TIMESTAMP": "2001",
+                "ARCHIVE_TIME": "2000",
+            },
         )
-        self.assertEqual(args.archive_timestamp, "2001")
+        self.assertEqual(args.timestamp, "2002")
+
+    def test_previous_long_option_is_still_supported(self):
+        args = parse_args(["--archive-timestamp", "2000"], environ={})
+        self.assertEqual(args.timestamp, "2000")
+
+    def test_short_help_option_displays_usage(self):
+        output = StringIO()
+        with redirect_stdout(output), self.assertRaises(SystemExit) as exit_error:
+            parse_args(["-h"], environ={})
+        self.assertEqual(exit_error.exception.code, 0)
+        self.assertIn("usage:", output.getvalue())
 
 
 class ResponseTests(unittest.TestCase):
