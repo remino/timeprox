@@ -6,6 +6,9 @@
 	"author": "Rémino Rem (https://remino.net)",
 	"license": "ISC",
 	"private": true,
+	"engines": {
+		"node": ">=20"
+	},
 	"main": "server.js",
 	"bin": {
 		"timeprox": "./server.js"
