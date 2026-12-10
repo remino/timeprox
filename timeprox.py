@@ -43,7 +43,7 @@ def archive_url(request_url, timestamp=DEFAULT_TIMESTAMP):
         query = f"?{parsed.query}" if parsed.query else ""
         return f"https://web.archive.org{parsed.path}{query}"
     capture_time = timestamp + TIME_FALLBACK[len(timestamp) :]
-    return f"https://web.archive.org/web/{capture_time}/{request_url}"
+    return f"https://web.archive.org/web/{capture_time}id_/{request_url}"
 
 
 def prepare_memento_url(url):

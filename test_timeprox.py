@@ -21,13 +21,13 @@ class ArchiveUrlTests(unittest.TestCase):
     def test_default_timestamp_uses_fallback(self):
         self.assertEqual(
             archive_url("http://example.com/"),
-            f"https://web.archive.org/web/{TIME_FALLBACK}/http://example.com/",
+            f"https://web.archive.org/web/{TIME_FALLBACK}id_/http://example.com/",
         )
 
     def test_configured_timestamp_is_padded_from_fallback(self):
         self.assertEqual(
             archive_url("http://example.com/", "2001"),
-            "https://web.archive.org/web/20010614065737/http://example.com/",
+            "https://web.archive.org/web/20010614065737id_/http://example.com/",
         )
 
     def test_replay_url_is_passed_through(self):
@@ -210,7 +210,7 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(response.user_agent, "RetroBrowser/1.0")
         self.assertEqual(
             response.target,
-            "https://web.archive.org/web/19990614065737/http://www.yahoo.com/",
+            "https://web.archive.org/web/19990614065737id_/http://www.yahoo.com/",
         )
 
     @staticmethod
