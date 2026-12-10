@@ -39,7 +39,8 @@ def archive_url(request_url, archive_time=ARCHIVE_TIME):
     """Map an absolute browser URL to the corresponding Wayback URL."""
     parsed = urlsplit(request_url)
     if re.match(r"^/web/\d+(?:[a-z]{2}_)?/", parsed.path, flags=re.I):
-        return f"https://web.archive.org{parsed.path}"
+        query = f"?{parsed.query}" if parsed.query else ""
+        return f"https://web.archive.org{parsed.path}{query}"
     timestamp = archive_time + TIME_FALLBACK[len(archive_time) :]
     return f"https://web.archive.org/web/{timestamp}/{request_url}"
 

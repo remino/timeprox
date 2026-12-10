@@ -44,6 +44,24 @@ class ArchiveUrlTests(unittest.TestCase):
             ),
         )
 
+    def test_replay_query_string_is_preserved(self):
+        request_url = (
+            "http://web.archive.org/web/20000101id_/http://example.com/search"
+            "?q=retro&lang=en"
+        )
+        target = archive_url(request_url)
+        self.assertEqual(
+            target,
+            "https://web.archive.org/web/20000101id_/http://example.com/search?q=retro&lang=en",
+        )
+        self.assertEqual(
+            prepare_memento_url(target),
+            (
+                "https://web.archive.org/web/20000101000000id_/http://example.com/search?q=retro&lang=en",
+                False,
+            ),
+        )
+
 
 class ResponseTests(unittest.TestCase):
     def test_text_rewriting(self):
