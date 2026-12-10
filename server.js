@@ -1,6 +1,7 @@
 #!/usr/bin/env node
 
-const charset = require('charset')
+/* global fetch */
+
 const http = require('http')
 const { decode, encode } = require('iconv-lite')
 
@@ -74,35 +75,50 @@ const isFetchResText = fetchRes => {
 
 const isFetchResTs404 = fetchRes => fetchRes.headers.get('x-ts') === '404'
 
-const isFetchResYear = (setYear, fetchRes) =>
-	isStartOf(`/web/${setYear}`, new URL(fetchRes.url).pathname)
-
 const setContentType = (fetchRes, res) => {
 	const { headers } = fetchRes
 	const contentType = headers.get('content-type')
 
-	if (!contentType) {
-		const guessedContentType = headers.get('x-archive-guessed-content-type')
-		const guessedCharset = headers.get('x-archive-guessed-charset')
-		const mimeCharset = guessedCharset ? `; charset=${guessedCharset}` : ''
-
-		if (guessedContentType && guessedCharset) {
-			res.setHeader('content-type', `${guessedContentType}${mimeCharset}`)
-		}
+	if (contentType) {
+		res.setHeader('content-type', contentType)
+		return
 	}
 
-	res.setHeader('content-type', contentType)
+	const guessedContentType = headers.get('x-archive-guessed-content-type')
+	const guessedCharset = headers.get('x-archive-guessed-charset')
+	if (guessedContentType) {
+		const mimeCharset = guessedCharset ? `; charset=${guessedCharset}` : ''
+		res.setHeader('content-type', `${guessedContentType}${mimeCharset}`)
+	}
 }
 
 const setHeaders = (fetchRes, req, res) => {
-	const headers = fetchRes.headers.entries()
+	const hopByHopHeaders = [
+		'connection',
+		'content-encoding',
+		'content-length',
+		'keep-alive',
+		'link',
+		'proxy-authenticate',
+		'proxy-authorization',
+		'te',
+		'trailers',
+		'transfer-encoding',
+		'upgrade',
+	]
+	const connectionHeader = fetchRes.headers.get('connection') || ''
+	const connectionHeaders = connectionHeader.split(',')
+		.map(name => name.trim().toLowerCase())
 
-	Object.keys(headers).forEach(name => {
-		if (['content-encoding', 'link', 'transfer-encoding'].includes(name)) return
-		if ([/^x-archive-(?!orig)/].find(r => r.test(name))) return
-		res.setHeader(name.replace(/^x-archive-orig-/, ''), headers[name])
+	fetchRes.headers.forEach((value, name) => {
+		const responseName = name.replace(/^x-archive-orig-/, '')
+		if (hopByHopHeaders.includes(name) || hopByHopHeaders.includes(responseName)) return
+		if (connectionHeaders.includes(name) || connectionHeaders.includes(responseName)) return
+		if (/^x-archive-(?!orig)/.test(name)) return
+		res.setHeader(responseName, value)
 	})
 
+	res.statusCode = fetchRes.status
 	res.setHeader(`x-${proxyName}-archive-url`, fetchRes.url)
 	res.setHeader(`x-${proxyName}-request-time`, formatDate())
 	res.setHeader(`x-${proxyName}-request-url`, req.url)
@@ -117,7 +133,6 @@ const sendBody = async (fetchRes, res) => {
 		return
 	}
 
-	const contentType = res.getHeader('content-type')
 	const bodyCharset =
 		fetchRes.headers.get('x-archive-guessed-charset') || 'utf8'
 	// Need to rewrite this to use decodeStream instead but we need to know the
@@ -136,7 +151,8 @@ const notFound = (res, url) => {
 
 const serverError = (res, e) => {
 	console.error(e)
-	return res.writeHead(500).end(`${proxyName}: Server Error\n\n${e}`)
+	if (res.headersSent) return res.destroy()
+	return res.writeHead(502).end(`${proxyName}: Bad Gateway`)
 }
 
 const server = http.createServer((req, res) => {

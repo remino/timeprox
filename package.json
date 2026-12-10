@@ -24,10 +24,8 @@
 		"nodemon": "^2.0.20"
 	},
 	"dependencies": {
-		"charset": "^1.0.1",
 		"http-proxy": "^1.18.1",
 		"iconv-lite": "^0.5.1",
-		"node-fetch-cjs": "^3.2.10",
 		"pem": "^1.14.4"
 	}
 }
