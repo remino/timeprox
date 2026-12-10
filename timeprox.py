@@ -1,6 +1,7 @@
 #!/usr/bin/env python3
 """HTTP proxy that serves pages through the Internet Archive Wayback Machine."""
 
+import argparse
 from datetime import datetime, timedelta
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
@@ -11,8 +12,8 @@ from wayback import WaybackClient, WaybackSession
 from wayback.exceptions import NoMementoError, MementoPlaybackError, RateLimitError
 
 
-PORT = int(os.environ.get("PORT", "3000"))
-ARCHIVE_TIME = os.environ.get("ARCHIVE_TIME", "")
+DEFAULT_PORT = 3000
+DEFAULT_ARCHIVE_TIMESTAMP = ""
 PROXY_NAME = "timeprox"
 VERSION = "0.6.0"
 TIME_FALLBACK = "19980614065737"
@@ -35,13 +36,13 @@ HOP_BY_HOP_HEADERS = {
 }
 
 
-def archive_url(request_url, archive_time=ARCHIVE_TIME):
+def archive_url(request_url, archive_timestamp=DEFAULT_ARCHIVE_TIMESTAMP):
     """Map an absolute browser URL to the corresponding Wayback URL."""
     parsed = urlsplit(request_url)
     if re.match(r"^/web/\d+(?:[a-z]{2}_)?/", parsed.path, flags=re.I):
         query = f"?{parsed.query}" if parsed.query else ""
         return f"https://web.archive.org{parsed.path}{query}"
-    timestamp = archive_time + TIME_FALLBACK[len(archive_time) :]
+    timestamp = archive_timestamp + TIME_FALLBACK[len(archive_timestamp) :]
     return f"https://web.archive.org/web/{timestamp}/{request_url}"
 
 
@@ -94,6 +95,31 @@ def format_date():
     return datetime.now().astimezone().isoformat(timespec="seconds")
 
 
+def parse_args(argv=None, environ=None):
+    parser = argparse.ArgumentParser(description="HTTP proxy to the Wayback Machine")
+    parser.add_argument("--port", type=int, help="port to listen on (default: 3000)")
+    parser.add_argument(
+        "--archive-timestamp",
+        help="Wayback timestamp or timestamp prefix (default: 19980614065737)",
+    )
+    args = parser.parse_args(argv)
+    environ = os.environ if environ is None else environ
+
+    raw_port = args.port if args.port is not None else environ.get("PORT", DEFAULT_PORT)
+    try:
+        args.port = int(raw_port)
+    except (TypeError, ValueError):
+        parser.error("PORT and --port must be integers")
+    if not 0 <= args.port <= 65535:
+        parser.error("PORT and --port must be between 0 and 65535")
+
+    if args.archive_timestamp is None:
+        args.archive_timestamp = environ.get(
+            "ARCHIVE_TIMESTAMP", environ.get("ARCHIVE_TIME", DEFAULT_ARCHIVE_TIMESTAMP)
+        )
+    return args
+
+
 def send_text_response(handler, status, text, retry_after=None):
     body = text.encode()
     handler.send_response(status)
@@ -109,11 +135,14 @@ class ProxyHandler(BaseHTTPRequestHandler):
     """Fetch and relay archived responses to browser clients."""
 
     protocol_version = "HTTP/1.0"
+    archive_timestamp = DEFAULT_ARCHIVE_TIMESTAMP
 
     def do_GET(self):
         request_url = self.path
         user_agent = self.headers.get("User-Agent", DEFAULT_USER_AGENT)
-        target, exact = prepare_memento_url(archive_url(request_url))
+        target, exact = prepare_memento_url(
+            archive_url(request_url, self.archive_timestamp)
+        )
         response_started = False
         try:
             session = WaybackSession(user_agent=user_agent)
@@ -165,9 +194,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
         return
 
 
-def main():
-    server = ThreadingHTTPServer(("", PORT), ProxyHandler)
-    print(f"HTTP Proxy: http://localhost:{PORT}")
+def main(argv=None):
+    args = parse_args(argv)
+    ProxyHandler.archive_timestamp = args.archive_timestamp
+    server = ThreadingHTTPServer(("", args.port), ProxyHandler)
+    print(f"HTTP Proxy: http://localhost:{args.port}")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

@@ -26,7 +26,13 @@ python timeprox.py
 
 The `timeprox` command is also installed in your Python environment's scripts directory. The HTTP proxy listens on port 3000 by default. Set your retro browser to use the proxy, then browse the Web as usual. Now you're not only surfing, you're [_retrosurfing!_](https://remino.net/retrosurfing/)
 
-By default, pages are loaded from captures around June 14, 1998, when available. Set `ARCHIVE_TIME` to a different Wayback timestamp prefix to change the target capture time. Set `PORT` to change the listening port.
+Use `--port` to choose the listening port and `--archive-timestamp` to set a Wayback timestamp or prefix. For example:
+
+```sh
+python timeprox.py --port 8080 --archive-timestamp 20000101
+```
+
+The equivalent environment variables are `PORT` and `ARCHIVE_TIMESTAMP`. Command-line options take priority over environment variables; omitted settings use the defaults. `ARCHIVE_TIME` remains supported as a legacy alias when `ARCHIVE_TIMESTAMP` is unset. By default, Timeprox uses the Wayback timestamp `19980614065737` (June 14, 1998).
 
 Timeprox uses the [`wayback` Python package](https://github.com/edgi-govdata-archiving/wayback) to load Wayback captures.
 

@@ -10,6 +10,7 @@ from timeprox import (
     TIME_FALLBACK,
     archive_url,
     filter_text,
+    parse_args,
     prepare_memento_url,
     response_headers,
 )
@@ -61,6 +62,35 @@ class ArchiveUrlTests(unittest.TestCase):
                 False,
             ),
         )
+
+
+class ArgumentTests(unittest.TestCase):
+    def test_defaults(self):
+        args = parse_args([], environ={})
+        self.assertEqual(args.port, 3000)
+        self.assertEqual(args.archive_timestamp, "")
+
+    def test_environment_values_and_legacy_archive_time(self):
+        args = parse_args(
+            [], environ={"PORT": "8080", "ARCHIVE_TIME": "2000"}
+        )
+        self.assertEqual(args.port, 8080)
+        self.assertEqual(args.archive_timestamp, "2000")
+
+    def test_cli_arguments_override_environment(self):
+        args = parse_args(
+            ["--port", "9000", "--archive-timestamp", "20000101"],
+            environ={"PORT": "8080", "ARCHIVE_TIMESTAMP": "1999"},
+        )
+        self.assertEqual(args.port, 9000)
+        self.assertEqual(args.archive_timestamp, "20000101")
+
+    def test_new_archive_environment_variable_overrides_legacy_name(self):
+        args = parse_args(
+            [],
+            environ={"ARCHIVE_TIMESTAMP": "2001", "ARCHIVE_TIME": "2000"},
+        )
+        self.assertEqual(args.archive_timestamp, "2001")
 
 
 class ResponseTests(unittest.TestCase):
