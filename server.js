@@ -7,7 +7,7 @@ const { decode, encode } = require('iconv-lite')
 const port = process.env.PORT || 3000
 const time = process.env.ARCHIVE_TIME || ''
 const proxyName = 'timeprox'
-const timeFallback = '19980101000000'
+const timeFallback = '19980614065737'
 
 process.on('uncaughtException', e => {
 	console.error(e)
