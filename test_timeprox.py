@@ -9,6 +9,7 @@ from timeprox import (
     TIME_FALLBACK,
     archive_url,
     filter_text,
+    prepare_memento_url,
     response_headers,
 )
 
@@ -30,6 +31,16 @@ class ArchiveUrlTests(unittest.TestCase):
         self.assertEqual(
             archive_url("http://example.com/web/20001231000000id_/http://example.org/"),
             "https://web.archive.org/web/20001231000000id_/http://example.org/",
+        )
+
+    def test_abbreviated_replay_timestamp_is_expanded_and_uses_nearest_capture(self):
+        url = "https://web.archive.org/web/20000101id_/http://www.yahoo.com/"
+        self.assertEqual(
+            prepare_memento_url(url),
+            (
+                "https://web.archive.org/web/20000101000000id_/http://www.yahoo.com/",
+                False,
+            ),
         )
 
 
@@ -68,7 +79,7 @@ class ProxyTests(unittest.TestCase):
             def __exit__(self, *_args):
                 return False
 
-            def get_memento(self, _url):
+            def get_memento(self, _url, **_kwargs):
                 if error:
                     raise error
                 return memento

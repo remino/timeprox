@@ -44,6 +44,16 @@ def archive_url(request_url, archive_time=ARCHIVE_TIME):
     return f"https://web.archive.org/web/{timestamp}/{request_url}"
 
 
+def prepare_memento_url(url):
+    """Expand abbreviated capture dates for the Wayback client parser."""
+    match = re.match(r"^(https://web\.archive\.org/web/)(\d{1,14})([a-z]{2}_)?/(.+)$", url, re.I)
+    if not match or len(match.group(2)) == 14:
+        return url, True
+    prefix, timestamp, mode, original_url = match.groups()
+    normalized = f"{prefix}{timestamp.ljust(14, '0')}{mode or ''}/{original_url}"
+    return normalized, False
+
+
 def filter_text(body):
     """Remove Wayback's banner and rewrite links for old HTTP-only browsers."""
     body = re.sub(r"https://web\.archive\.org/", "http://web.archive.org/", body, flags=re.I)
@@ -102,11 +112,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
     def do_GET(self):
         request_url = self.path
         user_agent = self.headers.get("User-Agent", DEFAULT_USER_AGENT)
-        target = archive_url(request_url)
+        target, exact = prepare_memento_url(archive_url(request_url))
         response_started = False
         try:
             with WaybackClient(user_agent=user_agent) as client:
-                with client.get_memento(target) as memento:
+                with client.get_memento(target, exact=exact) as memento:
                     print(f"[{format_date()}] {request_url} => {memento.memento_url}")
                     body = memento.content
                     content_type = memento.headers.get("Content-Type", "")
