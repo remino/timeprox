@@ -274,6 +274,26 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(response.getheader("X-timeprox-request-url"), "http://example.com/")
         self.assertEqual(response.getheader("Content-Type"), "text/html; charset=windows-1252")
 
+    def test_wayback_guessed_charset_is_used_for_text_decoding(self):
+        memento = self.make_memento(
+            content_type="text/html",
+            content=b"<p>caf\xc3\xa9</p>",
+            encoding="windows-1252",
+            raw_headers={"X-Archive-Guessed-Charset": "utf-8"},
+        )
+        _response, body = self.request(memento=memento)
+        self.assertIn("café".encode("utf-8"), body)
+
+    def test_unsupported_guessed_charset_falls_back_to_memento_encoding(self):
+        memento = self.make_memento(
+            content_type="text/html",
+            content=b"<p>caf\xe9</p>",
+            encoding="windows-1252",
+            raw_headers={"X-Archive-Guessed-Charset": "not-a-real-codec"},
+        )
+        _response, body = self.request(memento=memento)
+        self.assertIn("café".encode("utf-8"), body)
+
     def test_configured_timeframe_uses_nearest_capture_and_forwards_user_agent(self):
         response, _body = self.request(
             memento=self.make_memento(),
@@ -343,11 +363,17 @@ class ProxyTests(unittest.TestCase):
         self.assertIsNone(response.target)
 
     @staticmethod
-    def make_memento(content_type="text/html; charset=windows-1252", content=None):
+    def make_memento(
+        content_type="text/html; charset=windows-1252",
+        content=None,
+        encoding="windows-1252",
+        raw_headers=None,
+    ):
         return type("FakeMemento", (), {
             "status_code": 200,
             "headers": {"Content-Type": content_type},
-            "encoding": "windows-1252",
+            "encoding": encoding,
+            "_raw_headers": raw_headers or {},
             "content": content or b"<html><head>toolbar<!-- End Wayback Rewrite JS Include --></head><body>ok</body></html>",
             "memento_url": "https://web.archive.org/web/19980614id_/http://example.com/",
             "__enter__": lambda self: self,

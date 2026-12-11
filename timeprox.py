@@ -2,6 +2,7 @@
 """HTTP proxy that serves pages through the Internet Archive Wayback Machine."""
 
 import argparse
+import codecs
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -101,6 +102,21 @@ def capture_timestamp(archive_url):
     """Extract the capture timestamp from a Wayback replay URL."""
     match = re.search(r"/web/(\d{1,14})(?:[a-z]{2}_)?/", urlsplit(archive_url).path, re.I)
     return match.group(1) if match else None
+
+
+def memento_encoding(memento):
+    """Prefer Wayback's inferred charset over the HTTP client's guess."""
+    raw_headers = getattr(memento, "_raw_headers", {})
+    inferred = raw_headers.get("X-Archive-Guessed-Charset")
+    if inferred:
+        inferred = inferred.strip()
+        try:
+            codecs.lookup(inferred)
+        except LookupError:
+            pass
+        else:
+            return inferred
+    return memento.encoding or "utf-8"
 
 
 def request_timeframe(headers, fallback=DEFAULT_TIMEFRAME):
@@ -227,7 +243,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     content_type = memento.headers.get("Content-Type", "")
                     if content_type.lower().startswith(TEXT_TYPES):
                         body = filter_text(
-                            body.decode(memento.encoding or "utf-8", errors="replace")
+                            body.decode(memento_encoding(memento), errors="replace")
                         ).encode("utf-8")
 
                     memento_url = memento.memento_url
