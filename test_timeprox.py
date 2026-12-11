@@ -10,13 +10,13 @@ from wayback.exceptions import NoMementoError, RateLimitError
 from cache import ResponseCache
 from timeprox import (
     ProxyHandler,
-    TIME_FALLBACK,
+    TIMEFRAME_FALLBACK,
     archive_url,
     capture_timestamp,
     filter_text,
     parse_args,
     prepare_memento_url,
-    request_timestamp,
+    request_timeframe,
     response_headers,
 )
 
@@ -28,13 +28,13 @@ class ArchiveUrlTests(unittest.TestCase):
             "20000101",
         )
 
-    def test_default_timestamp_uses_fallback(self):
+    def test_default_timeframe_uses_fallback(self):
         self.assertEqual(
             archive_url("http://example.com/"),
-            f"https://web.archive.org/web/{TIME_FALLBACK}id_/http://example.com/",
+            f"https://web.archive.org/web/{TIMEFRAME_FALLBACK}id_/http://example.com/",
         )
 
-    def test_configured_timestamp_is_padded_from_fallback(self):
+    def test_configured_timeframe_is_padded_from_fallback(self):
         self.assertEqual(
             archive_url("http://example.com/", "2001"),
             "https://web.archive.org/web/20010614065737id_/http://example.com/",
@@ -73,19 +73,19 @@ class ArgumentTests(unittest.TestCase):
     def test_defaults(self):
         args = parse_args([], environ={})
         self.assertEqual(args.port, 3000)
-        self.assertEqual(args.timestamp, "")
+        self.assertEqual(args.timeframe, "")
 
     def test_environment_values(self):
         args = parse_args(
             [],
             environ={
                 "PORT": "8080",
-                "TIMESTAMP": "2000",
+                "TIMEPROX_TIMEFRAME": "2000",
                 "XDG_CACHE_HOME": "/tmp/cache",
             },
         )
         self.assertEqual(args.port, 8080)
-        self.assertEqual(args.timestamp, "2000")
+        self.assertEqual(args.timeframe, "2000")
         self.assertEqual(str(args.cache_dir), "/tmp/cache/timeprox")
 
     def test_cli_arguments_override_environment(self):
@@ -93,12 +93,12 @@ class ArgumentTests(unittest.TestCase):
             ["-p", "9000", "-t", "20000101", "-c", "/tmp/cli-cache"],
             environ={
                 "PORT": "8080",
-                "TIMESTAMP": "1999",
+                "TIMEPROX_TIMEFRAME": "1999",
                 "TIMEPROX_CACHE_DIR": "/tmp/env-cache",
             },
         )
         self.assertEqual(args.port, 9000)
-        self.assertEqual(args.timestamp, "20000101")
+        self.assertEqual(args.timeframe, "20000101")
         self.assertEqual(str(args.cache_dir), "/tmp/cli-cache")
 
     def test_cache_environment_variable_is_used(self):
@@ -107,9 +107,18 @@ class ArgumentTests(unittest.TestCase):
 
     def test_old_environment_variable_names_are_ignored(self):
         args = parse_args(
-            [], environ={"ARCHIVE_TIMESTAMP": "2001", "ARCHIVE_TIME": "2000"}
+            [],
+            environ={
+                "TIMESTAMP": "1999",
+                "ARCHIVE_TIMESTAMP": "2001",
+                "ARCHIVE_TIME": "2000",
+            },
         )
-        self.assertEqual(args.timestamp, "")
+        self.assertEqual(args.timeframe, "")
+
+    def test_long_timeframe_option_is_supported(self):
+        args = parse_args(["--timeframe", "1999"], environ={})
+        self.assertEqual(args.timeframe, "1999")
 
     def test_short_help_option_displays_usage(self):
         output = StringIO()
@@ -119,21 +128,21 @@ class ArgumentTests(unittest.TestCase):
         self.assertIn("usage:", output.getvalue())
 
 
-class TimestampHeaderTests(unittest.TestCase):
-    def test_custom_timestamp_header_accepts_prefix(self):
-        self.assertEqual(request_timestamp({"X-Timeprox-Timestamp": "1999"}), "1999")
+class TimeframeHeaderTests(unittest.TestCase):
+    def test_custom_timeframe_header_accepts_prefix(self):
+        self.assertEqual(request_timeframe({"X-Timeprox-Timeframe": "1999"}), "1999")
 
-    def test_accept_datetime_is_converted_to_utc_wayback_timestamp(self):
+    def test_accept_datetime_is_converted_to_utc_wayback_timeframe(self):
         self.assertEqual(
-            request_timestamp({"Accept-Datetime": "Fri, 31 Dec 1999 23:59:59 GMT"}),
+            request_timeframe({"Accept-Datetime": "Fri, 31 Dec 1999 23:59:59 GMT"}),
             "19991231235959",
         )
 
-    def test_custom_timestamp_takes_precedence(self):
+    def test_custom_timeframe_takes_precedence(self):
         self.assertEqual(
-            request_timestamp(
+            request_timeframe(
                 {
-                    "X-Timeprox-Timestamp": "2001",
+                    "X-Timeprox-Timeframe": "2001",
                     "Accept-Datetime": "Fri, 31 Dec 1999 23:59:59 GMT",
                 }
             ),
@@ -141,13 +150,19 @@ class TimestampHeaderTests(unittest.TestCase):
         )
 
     def test_missing_headers_use_configured_fallback(self):
-        self.assertEqual(request_timestamp({}, "2000"), "2000")
+        self.assertEqual(request_timeframe({}, "2000"), "2000")
+
+    def test_old_custom_header_is_not_supported(self):
+        self.assertEqual(
+            request_timeframe({"X-Timeprox-Timestamp": "1999"}, "2000"),
+            "2000",
+        )
 
     def test_invalid_headers_are_rejected(self):
-        with self.assertRaisesRegex(ValueError, "X-Timeprox-Timestamp"):
-            request_timestamp({"X-Timeprox-Timestamp": "not-a-date"})
+        with self.assertRaisesRegex(ValueError, "X-Timeprox-Timeframe"):
+            request_timeframe({"X-Timeprox-Timeframe": "not-a-date"})
         with self.assertRaisesRegex(ValueError, "Accept-Datetime"):
-            request_timestamp({"Accept-Datetime": "1999"})
+            request_timeframe({"Accept-Datetime": "1999"})
 
 
 class ResponseTests(unittest.TestCase):
@@ -180,7 +195,7 @@ class ProxyTests(unittest.TestCase):
         error=None,
         request_url="http://example.com/",
         user_agent=None,
-        timestamp="",
+        timeframe="",
         cache=None,
         request_headers=None,
     ):
@@ -211,7 +226,7 @@ class ProxyTests(unittest.TestCase):
 
         handler = object.__new__(ProxyHandler)
         handler.path = request_url
-        handler.timestamp = timestamp
+        handler.timeframe = timeframe
         handler.cache = cache
 
         class Headers:
@@ -259,12 +274,12 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(response.getheader("X-timeprox-request-url"), "http://example.com/")
         self.assertEqual(response.getheader("Content-Type"), "text/html; charset=windows-1252")
 
-    def test_configured_year_uses_nearest_capture_and_forwards_user_agent(self):
+    def test_configured_timeframe_uses_nearest_capture_and_forwards_user_agent(self):
         response, _body = self.request(
             memento=self.make_memento(),
             request_url="http://www.yahoo.com/",
             user_agent="RetroBrowser/1.0",
-            timestamp="1999",
+            timeframe="1999",
         )
         self.assertFalse(response.client_options["exact"])
         self.assertEqual(response.client_options["target_window"], timedelta.max)
@@ -274,23 +289,23 @@ class ProxyTests(unittest.TestCase):
             "https://web.archive.org/web/19990614065737id_/http://www.yahoo.com/",
         )
 
-    def test_custom_timestamp_header_overrides_configured_timestamp(self):
+    def test_custom_timeframe_header_overrides_configured_timeframe(self):
         response, _body = self.request(
             memento=self.make_memento(),
             request_url="http://www.yahoo.com/",
-            timestamp="2001",
-            request_headers={"X-Timeprox-Timestamp": "1999"},
+            timeframe="2001",
+            request_headers={"X-Timeprox-Timeframe": "1999"},
         )
         self.assertEqual(
             response.target,
             "https://web.archive.org/web/19990614065737id_/http://www.yahoo.com/",
         )
 
-    def test_accept_datetime_header_overrides_configured_timestamp(self):
+    def test_accept_datetime_header_overrides_configured_timeframe(self):
         response, _body = self.request(
             memento=self.make_memento(),
             request_url="http://www.yahoo.com/",
-            timestamp="2001",
+            timeframe="2001",
             request_headers={"Accept-Datetime": "Fri, 31 Dec 1999 23:59:59 GMT"},
         )
         self.assertEqual(
@@ -298,10 +313,10 @@ class ProxyTests(unittest.TestCase):
             "https://web.archive.org/web/19991231235959id_/http://www.yahoo.com/",
         )
 
-    def test_effective_timestamp_is_used_for_cache_lookup_and_storage(self):
+    def test_effective_timeframe_is_used_for_cache_lookup_and_storage(self):
         with tempfile.TemporaryDirectory() as directory:
             cache = ResponseCache(directory)
-            request_headers = {"X-Timeprox-Timestamp": "1999"}
+            request_headers = {"X-Timeprox-Timeframe": "1999"}
             self.request(
                 memento=self.make_memento(),
                 request_url="http://www.yahoo.com/",
@@ -314,17 +329,17 @@ class ProxyTests(unittest.TestCase):
                 memento=self.make_memento(),
                 request_url="http://www.yahoo.com/",
                 cache=cache,
-                request_headers={"X-Timeprox-Timestamp": "2000"},
+                request_headers={"X-Timeprox-Timeframe": "2000"},
             )
         self.assertIsNotNone(second.target)
         self.assertIn("/web/20000614065737id_/", second.target)
 
-    def test_invalid_timestamp_header_returns_400(self):
+    def test_invalid_timeframe_header_returns_400(self):
         response, body = self.request(
-            request_headers={"X-Timeprox-Timestamp": "not-a-date"}
+            request_headers={"X-Timeprox-Timeframe": "not-a-date"}
         )
         self.assertEqual(response.status, 400)
-        self.assertIn(b"X-Timeprox-Timestamp", body)
+        self.assertIn(b"X-Timeprox-Timeframe", body)
         self.assertIsNone(response.target)
 
     @staticmethod

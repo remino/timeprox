@@ -139,16 +139,24 @@ class ResponseCache:
                 """
                 CREATE TABLE IF NOT EXISTS responses (
                     request_url TEXT NOT NULL,
-                    requested_timestamp TEXT NOT NULL,
+                    requested_timeframe TEXT NOT NULL,
                     capture_timestamp TEXT NOT NULL,
                     relative_path TEXT NOT NULL,
                     status INTEGER NOT NULL,
                     headers TEXT NOT NULL,
                     archive_url TEXT NOT NULL,
-                    PRIMARY KEY (request_url, requested_timestamp)
+                    PRIMARY KEY (request_url, requested_timeframe)
                 )
                 """
             )
+            columns = {
+                row["name"]
+                for row in connection.execute("PRAGMA table_info(responses)")
+            }
+            if "requested_timeframe" not in columns and "requested_timestamp" in columns:
+                connection.execute(
+                    "ALTER TABLE responses RENAME COLUMN requested_timestamp TO requested_timeframe"
+                )
             connection.execute(
                 """CREATE TABLE IF NOT EXISTS cache_paths (
                        path_key TEXT PRIMARY KEY,
@@ -197,14 +205,14 @@ class ResponseCache:
         finally:
             connection.close()
 
-    def get(self, request_url, requested_timestamp):
+    def get(self, request_url, requested_timeframe):
         """Return a cached response, or None when it is absent or incomplete."""
         request_url = _canonical_request_url(request_url)
         with self._database() as connection:
             row = connection.execute(
                 """SELECT * FROM responses
-                   WHERE request_url = ? AND requested_timestamp = ?""",
-                (request_url, requested_timestamp),
+                   WHERE request_url = ? AND requested_timeframe = ?""",
+                (request_url, requested_timeframe),
             ).fetchone()
             if row is None:
                 return None
@@ -214,8 +222,8 @@ class ResponseCache:
             except OSError:
                 connection.execute(
                     """DELETE FROM responses
-                       WHERE request_url = ? AND requested_timestamp = ?""",
-                    (request_url, requested_timestamp),
+                       WHERE request_url = ? AND requested_timeframe = ?""",
+                    (request_url, requested_timeframe),
                 )
                 return None
             return CacheEntry(
@@ -229,7 +237,7 @@ class ResponseCache:
     def put(
         self,
         request_url,
-        requested_timestamp,
+        requested_timeframe,
         capture_timestamp,
         status,
         headers,
@@ -282,10 +290,10 @@ class ResponseCache:
                 )
             connection.execute(
                 """INSERT INTO responses (
-                       request_url, requested_timestamp, capture_timestamp,
+                       request_url, requested_timeframe, capture_timestamp,
                        relative_path, status, headers, archive_url
                    ) VALUES (?, ?, ?, ?, ?, ?, ?)
-                   ON CONFLICT (request_url, requested_timestamp) DO UPDATE SET
+                   ON CONFLICT (request_url, requested_timeframe) DO UPDATE SET
                        capture_timestamp = excluded.capture_timestamp,
                        relative_path = excluded.relative_path,
                        status = excluded.status,
@@ -293,7 +301,7 @@ class ResponseCache:
                        archive_url = excluded.archive_url""",
                 (
                     canonical_url,
-                    requested_timestamp,
+                    requested_timeframe,
                     capture_timestamp,
                     relative_path,
                     status,
