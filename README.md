@@ -34,6 +34,14 @@ python timeprox.py -p 8080 -t 20000101 -c ~/.cache/timeprox
 
 The equivalent environment variables are `PORT`, `TIMESTAMP`, and `TIMEPROX_CACHE_DIR`. Command-line options take priority over environment variables; omitted settings use the defaults. By default, Timeprox uses the Wayback timestamp `19980614065737` (June 14, 1998) and stores its cache in `$XDG_CACHE_HOME/timeprox` or `~/.cache/timeprox` when `XDG_CACHE_HOME` is not set.
 
+Clients can override the configured timestamp for one request with `X-Timeprox-Timestamp` (a Wayback timestamp or prefix) or the standard `Accept-Datetime` header (an HTTP date). `X-Timeprox-Timestamp` takes precedence when both are supplied; otherwise Timeprox uses `Accept-Datetime`, then the configured timestamp. Invalid timestamp headers receive HTTP 400. For example:
+
+```sh
+curl -x http://localhost:3000 -H 'X-Timeprox-Timestamp: 1999' http://www.yahoo.com/
+```
+
+The effective requested timestamp is part of the SQLite lookup key. Body paths and hashes use the capture timestamp returned by Wayback, so requests for different timestamps can share a body when they resolve to the same capture.
+
 Timeprox stores response bodies in files and indexes them in a SQLite database under the cache directory. The cache can be deleted at any time; missing cache entries are fetched again from Wayback.
 
 Readable paths use the first URL that claims a path. Later URLs that map to the same path, such as `/` and `/index.html`, use a hashed path instead.

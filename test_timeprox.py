@@ -16,6 +16,7 @@ from timeprox import (
     filter_text,
     parse_args,
     prepare_memento_url,
+    request_timestamp,
     response_headers,
 )
 
@@ -118,6 +119,37 @@ class ArgumentTests(unittest.TestCase):
         self.assertIn("usage:", output.getvalue())
 
 
+class TimestampHeaderTests(unittest.TestCase):
+    def test_custom_timestamp_header_accepts_prefix(self):
+        self.assertEqual(request_timestamp({"X-Timeprox-Timestamp": "1999"}), "1999")
+
+    def test_accept_datetime_is_converted_to_utc_wayback_timestamp(self):
+        self.assertEqual(
+            request_timestamp({"Accept-Datetime": "Fri, 31 Dec 1999 23:59:59 GMT"}),
+            "19991231235959",
+        )
+
+    def test_custom_timestamp_takes_precedence(self):
+        self.assertEqual(
+            request_timestamp(
+                {
+                    "X-Timeprox-Timestamp": "2001",
+                    "Accept-Datetime": "Fri, 31 Dec 1999 23:59:59 GMT",
+                }
+            ),
+            "2001",
+        )
+
+    def test_missing_headers_use_configured_fallback(self):
+        self.assertEqual(request_timestamp({}, "2000"), "2000")
+
+    def test_invalid_headers_are_rejected(self):
+        with self.assertRaisesRegex(ValueError, "X-Timeprox-Timestamp"):
+            request_timestamp({"X-Timeprox-Timestamp": "not-a-date"})
+        with self.assertRaisesRegex(ValueError, "Accept-Datetime"):
+            request_timestamp({"Accept-Datetime": "1999"})
+
+
 class ResponseTests(unittest.TestCase):
     def test_text_rewriting(self):
         text = (
@@ -150,6 +182,7 @@ class ProxyTests(unittest.TestCase):
         user_agent=None,
         timestamp="",
         cache=None,
+        request_headers=None,
     ):
         client_options = []
         session_user_agents = []
@@ -183,7 +216,9 @@ class ProxyTests(unittest.TestCase):
 
         class Headers:
             def get(self, name, default=None):
-                return user_agent if name == "User-Agent" and user_agent else default
+                if name == "User-Agent":
+                    return user_agent if user_agent else default
+                return (request_headers or {}).get(name, default)
 
         handler.headers = Headers()
         handler.wfile = BytesIO()
@@ -238,6 +273,59 @@ class ProxyTests(unittest.TestCase):
             response.target,
             "https://web.archive.org/web/19990614065737id_/http://www.yahoo.com/",
         )
+
+    def test_custom_timestamp_header_overrides_configured_timestamp(self):
+        response, _body = self.request(
+            memento=self.make_memento(),
+            request_url="http://www.yahoo.com/",
+            timestamp="2001",
+            request_headers={"X-Timeprox-Timestamp": "1999"},
+        )
+        self.assertEqual(
+            response.target,
+            "https://web.archive.org/web/19990614065737id_/http://www.yahoo.com/",
+        )
+
+    def test_accept_datetime_header_overrides_configured_timestamp(self):
+        response, _body = self.request(
+            memento=self.make_memento(),
+            request_url="http://www.yahoo.com/",
+            timestamp="2001",
+            request_headers={"Accept-Datetime": "Fri, 31 Dec 1999 23:59:59 GMT"},
+        )
+        self.assertEqual(
+            response.target,
+            "https://web.archive.org/web/19991231235959id_/http://www.yahoo.com/",
+        )
+
+    def test_effective_timestamp_is_used_for_cache_lookup_and_storage(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache = ResponseCache(directory)
+            request_headers = {"X-Timeprox-Timestamp": "1999"}
+            self.request(
+                memento=self.make_memento(),
+                request_url="http://www.yahoo.com/",
+                cache=cache,
+                request_headers=request_headers,
+            )
+            self.assertIsNotNone(cache.get("http://www.yahoo.com/", "1999"))
+            self.assertIsNone(cache.get("http://www.yahoo.com/", "2000"))
+            second, _body = self.request(
+                memento=self.make_memento(),
+                request_url="http://www.yahoo.com/",
+                cache=cache,
+                request_headers={"X-Timeprox-Timestamp": "2000"},
+            )
+        self.assertIsNotNone(second.target)
+        self.assertIn("/web/20000614065737id_/", second.target)
+
+    def test_invalid_timestamp_header_returns_400(self):
+        response, body = self.request(
+            request_headers={"X-Timeprox-Timestamp": "not-a-date"}
+        )
+        self.assertEqual(response.status, 400)
+        self.assertIn(b"X-Timeprox-Timestamp", body)
+        self.assertIsNone(response.target)
 
     @staticmethod
     def make_memento(content_type="text/html; charset=windows-1252", content=None):

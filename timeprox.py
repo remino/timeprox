@@ -2,7 +2,8 @@
 """HTTP proxy that serves pages through the Internet Archive Wayback Machine."""
 
 import argparse
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
+from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 import re
@@ -102,6 +103,30 @@ def capture_timestamp(archive_url):
     return match.group(1) if match else None
 
 
+def request_timestamp(headers, fallback=DEFAULT_TIMESTAMP):
+    """Select a per-request timestamp from custom or Memento headers."""
+    timestamp = headers.get("X-Timeprox-Timestamp")
+    if timestamp is not None:
+        timestamp = timestamp.strip()
+        if not re.fullmatch(r"[0-9]{1,14}", timestamp):
+            raise ValueError("X-Timeprox-Timestamp must contain 1 to 14 digits")
+        return timestamp
+
+    accept_datetime = headers.get("Accept-Datetime")
+    if accept_datetime is not None:
+        try:
+            requested_date = parsedate_to_datetime(accept_datetime)
+        except (TypeError, ValueError, OverflowError) as error:
+            raise ValueError("Accept-Datetime must be a valid HTTP date") from error
+        if requested_date is None:
+            raise ValueError("Accept-Datetime must be a valid HTTP date")
+        if requested_date.tzinfo is None:
+            requested_date = requested_date.replace(tzinfo=timezone.utc)
+        return requested_date.astimezone(timezone.utc).strftime("%Y%m%d%H%M%S")
+
+    return fallback
+
+
 def parse_args(argv=None, environ=None):
     parser = argparse.ArgumentParser(description="HTTP proxy to the Wayback Machine")
     parser.add_argument("-p", "--port", type=int, help="port to listen on (default: 3000)")
@@ -163,9 +188,15 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
     def do_GET(self):
         request_url = self.path
+        try:
+            requested_timestamp = request_timestamp(self.headers, self.timestamp)
+        except ValueError as error:
+            send_text_response(self, 400, f"{PROXY_NAME}: {error}")
+            return
+
         if self.cache is not None:
             try:
-                cached = self.cache.get(request_url, self.timestamp)
+                cached = self.cache.get(request_url, requested_timestamp)
             except Exception as error:
                 print(f"{PROXY_NAME}: cache read failed: {error}")
                 cached = None
@@ -182,7 +213,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
 
         user_agent = self.headers.get("User-Agent", DEFAULT_USER_AGENT)
         target = prepare_memento_url(
-            archive_url(request_url, self.timestamp)
+            archive_url(request_url, requested_timestamp)
         )
         response_started = False
         try:
@@ -202,13 +233,13 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     memento_url = memento.memento_url
                     headers = response_headers(memento.headers)
                     if self.cache is not None:
-                        timestamp = capture_timestamp(memento_url)
-                        if timestamp:
+                        capture_time = capture_timestamp(memento_url)
+                        if capture_time:
                             try:
                                 self.cache.put(
                                     request_url,
-                                    self.timestamp,
-                                    timestamp,
+                                    requested_timestamp,
+                                    capture_time,
                                     memento.status_code,
                                     headers,
                                     body,
