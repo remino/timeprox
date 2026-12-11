@@ -87,7 +87,7 @@ def _canonical_request_url(request_url):
     return canonical
 
 
-def cache_location(request_url, capture_timestamp):
+def cache_location(request_url, capture_timestamp, force_hash=False):
     """Return a safe relative body path using the readable/hash layout."""
     if not re.fullmatch(r"\d{1,14}", str(capture_timestamp)):
         raise ValueError("capture timestamp must contain 1 to 14 digits")
@@ -107,14 +107,12 @@ def cache_location(request_url, capture_timestamp):
     ambiguous = (
         has_query
         or len(readable_path.encode("utf-8")) > READABLE_PATH_LIMIT
-        or path.endswith("/")
-        or path.rsplit("/", 1)[-1].lower() == "index.html"
         or not path.isascii()
         or path != path.lower()
         or "//" in path
         or any(segment in (".", "..") for segment in path.split("/"))
     )
-    if not ambiguous:
+    if not ambiguous and not force_hash:
         return readable_path
 
     identity = json.dumps(
@@ -150,6 +148,39 @@ class ResponseCache:
                     PRIMARY KEY (request_url, requested_timestamp)
                 )
                 """
+            )
+            connection.execute(
+                """CREATE TABLE IF NOT EXISTS cache_paths (
+                       path_key TEXT PRIMARY KEY,
+                       storage_key TEXT NOT NULL,
+                       relative_path TEXT NOT NULL
+                   )"""
+            )
+            self._backfill_path_reservations(connection)
+
+    @staticmethod
+    def _storage_key(request_url, capture_timestamp):
+        return json.dumps(
+            [_canonical_request_url(request_url), capture_timestamp],
+            separators=(",", ":"),
+        )
+
+    def _backfill_path_reservations(self, connection):
+        """Reserve paths already stored by older cache versions."""
+        rows = connection.execute(
+            "SELECT request_url, capture_timestamp, relative_path FROM responses"
+        ).fetchall()
+        for row in rows:
+            relative_path = row["relative_path"]
+            connection.execute(
+                """INSERT OR IGNORE INTO cache_paths (
+                       path_key, storage_key, relative_path
+                   ) VALUES (?, ?, ?)""",
+                (
+                    relative_path.casefold(),
+                    self._storage_key(row["request_url"], row["capture_timestamp"]),
+                    relative_path,
+                ),
             )
 
     def _connect(self):
@@ -206,19 +237,49 @@ class ResponseCache:
         archive_url,
     ):
         """Persist a response body and its lookup metadata."""
-        relative_path = cache_location(request_url, capture_timestamp)
-        request_url = _canonical_request_url(request_url)
-        body_path = self.root.joinpath(*relative_path.split("/"))
-        body_path.parent.mkdir(parents=True, exist_ok=True)
-        with tempfile.NamedTemporaryFile(dir=body_path.parent, delete=False) as stream:
-            temp_path = Path(stream.name)
-            stream.write(body)
-        try:
-            os.replace(temp_path, body_path)
-        finally:
-            temp_path.unlink(missing_ok=True)
-
+        candidate_path = cache_location(request_url, capture_timestamp)
+        canonical_url = _canonical_request_url(request_url)
+        storage_key = self._storage_key(canonical_url, capture_timestamp)
         with self._database() as connection:
+            connection.execute("BEGIN IMMEDIATE")
+            candidate_key = candidate_path.casefold()
+            reservation = connection.execute(
+                "SELECT storage_key, relative_path FROM cache_paths WHERE path_key = ?",
+                (candidate_key,),
+            ).fetchone()
+            if reservation is not None and reservation["storage_key"] != storage_key:
+                candidate_path = cache_location(
+                    request_url, capture_timestamp, force_hash=True
+                )
+                candidate_key = candidate_path.casefold()
+                reservation = connection.execute(
+                    "SELECT storage_key, relative_path FROM cache_paths WHERE path_key = ?",
+                    (candidate_key,),
+                ).fetchone()
+                if reservation is not None and reservation["storage_key"] != storage_key:
+                    raise RuntimeError("hashed cache path is already reserved")
+            relative_path = (
+                reservation["relative_path"]
+                if reservation is not None
+                else candidate_path
+            )
+            body_path = self.root.joinpath(*relative_path.split("/"))
+            body_path.parent.mkdir(parents=True, exist_ok=True)
+            with tempfile.NamedTemporaryFile(dir=body_path.parent, delete=False) as stream:
+                temp_path = Path(stream.name)
+                stream.write(body)
+            try:
+                os.replace(temp_path, body_path)
+            finally:
+                temp_path.unlink(missing_ok=True)
+
+            if reservation is None:
+                connection.execute(
+                    """INSERT INTO cache_paths (
+                           path_key, storage_key, relative_path
+                       ) VALUES (?, ?, ?)""",
+                    (candidate_key, storage_key, relative_path),
+                )
             connection.execute(
                 """INSERT INTO responses (
                        request_url, requested_timestamp, capture_timestamp,
@@ -231,7 +292,7 @@ class ResponseCache:
                        headers = excluded.headers,
                        archive_url = excluded.archive_url""",
                 (
-                    request_url,
+                    canonical_url,
                     requested_timestamp,
                     capture_timestamp,
                     relative_path,

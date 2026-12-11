@@ -36,6 +36,8 @@ The equivalent environment variables are `PORT`, `TIMESTAMP`, and `TIMEPROX_CACH
 
 Timeprox stores response bodies in files and indexes them in a SQLite database under the cache directory. The cache can be deleted at any time; missing cache entries are fetched again from Wayback.
 
+Readable paths use the first URL that claims a path. Later URLs that map to the same path, such as `/` and `/index.html`, use a hashed path instead.
+
 Timeprox uses the [`wayback` Python package](https://github.com/edgi-govdata-archiving/wayback) to load Wayback captures.
 
 ## Docker

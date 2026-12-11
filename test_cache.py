@@ -28,13 +28,12 @@ class CacheLocationTests(unittest.TestCase):
         self.assertTrue(first.endswith("/file.html"))
         self.assertNotEqual(first, second)
 
-    def test_trailing_and_explicit_index_paths_are_hashed_separately(self):
+    def test_trailing_and_explicit_index_paths_have_same_readable_candidate(self):
         trailing = cache_location("http://example.com/dir/", TIMESTAMP)
         explicit = cache_location("http://example.com/dir/index.html", TIMESTAMP)
-        self.assertIn(f"{TIMESTAMP}/hash/", trailing)
-        self.assertIn(f"{TIMESTAMP}/hash/", explicit)
+        self.assertNotIn("/hash/", trailing)
         self.assertTrue(trailing.endswith("/index.html"))
-        self.assertNotEqual(trailing, explicit)
+        self.assertEqual(trailing, explicit)
 
     def test_case_variants_are_hashed_up_front(self):
         readable = cache_location("http://example.com/file.html", TIMESTAMP)
@@ -84,6 +83,32 @@ class CacheLocationTests(unittest.TestCase):
 
 
 class ResponseCacheTests(unittest.TestCase):
+    def _stored_paths(self, cache):
+        with cache._database() as connection:
+            return {
+                row["request_url"]: row["relative_path"]
+                for row in connection.execute(
+                    "SELECT request_url, relative_path FROM responses"
+                )
+            }
+
+    def test_first_index_form_keeps_readable_path_and_second_uses_hash(self):
+        for first_url, second_url in (
+            ("http://www.yahoo.com/", "http://www.yahoo.com/index.html"),
+            ("http://example.com/dir/index.html", "http://example.com/dir/"),
+        ):
+            with self.subTest(first_url=first_url), tempfile.TemporaryDirectory() as directory:
+                cache = ResponseCache(directory)
+                cache.put(first_url, "", TIMESTAMP, 200, {}, b"first", "archive")
+                cache.put(second_url, "", TIMESTAMP, 200, {}, b"second", "archive")
+                paths = self._stored_paths(cache)
+                first_path = paths[first_url]
+                second_path = paths[second_url]
+                self.assertNotIn("/hash/", first_path)
+                self.assertIn("/hash/", second_path)
+                self.assertEqual(cache.get(first_url, "").body, b"first")
+                self.assertEqual(cache.get(second_url, "").body, b"second")
+
     def test_cache_lookup_normalizes_host_case_and_default_port(self):
         with tempfile.TemporaryDirectory() as directory:
             cache = ResponseCache(directory)
