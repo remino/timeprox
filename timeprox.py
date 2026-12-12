@@ -104,19 +104,99 @@ def capture_timestamp(archive_url):
     return match.group(1) if match else None
 
 
-def memento_encoding(memento):
-    """Prefer Wayback's inferred charset over the HTTP client's guess."""
+def _raw_memento_headers(memento):
     raw_headers = getattr(memento, "_raw_headers", {})
+    return raw_headers if hasattr(raw_headers, "get") else {}
+
+
+def archived_content_type(memento):
+    """Return the archived Content-Type when Wayback exposes it."""
+    raw_headers = _raw_memento_headers(memento)
+    return (
+        raw_headers.get("X-Archive-Orig-Content-Type")
+        or memento.headers.get("Content-Type", "")
+    )
+
+
+def _content_type_charset(content_type):
+    match = re.search(
+        r'(?:^|;)\s*charset\s*=\s*(?:"([^"]+)"|\'([^\']+)\'|([^;\s]+))',
+        content_type,
+        re.I,
+    )
+    if not match:
+        return None
+    label = next(group for group in match.groups() if group is not None).strip()
+    try:
+        return codecs.lookup(label).name
+    except LookupError:
+        return None
+
+
+def memento_encoding_info(memento):
+    """Return the source encoding and whether a charset can be announced."""
+    raw_headers = _raw_memento_headers(memento)
+    archived_type = raw_headers.get("X-Archive-Orig-Content-Type", "")
+    encoding = _content_type_charset(archived_type)
+    if encoding:
+        return encoding, True
+
+    replay_types = (
+        memento.headers.get("Content-Type", ""),
+        raw_headers.get("Content-Type", ""),
+    )
+    for content_type in replay_types:
+        encoding = _content_type_charset(content_type)
+        if encoding:
+            return encoding, True
+
     inferred = raw_headers.get("X-Archive-Guessed-Charset")
     if inferred:
         inferred = inferred.strip()
         try:
-            codecs.lookup(inferred)
+            return codecs.lookup(inferred).name, True
         except LookupError:
             pass
-        else:
-            return inferred
-    return memento.encoding or "utf-8"
+    if memento.encoding:
+        try:
+            return codecs.lookup(memento.encoding).name, False
+        except LookupError:
+            pass
+    # Latin-1 is a reversible byte mapping when Wayback provides no charset.
+    return "latin-1", False
+
+
+def memento_encoding(memento):
+    """Select the archived charset, inferred charset, or package encoding."""
+    return memento_encoding_info(memento)[0]
+
+
+def add_content_type_charset(content_type, encoding):
+    """Add a known charset when the archived Content-Type lacks one."""
+    if _content_type_charset(content_type):
+        return content_type
+    content_type = re.sub(
+        r';\s*charset\s*=\s*(?:"[^"]+"|\'[^\']+\'|[^;\s]+)',
+        "",
+        content_type,
+        flags=re.I,
+    ).rstrip(" ;")
+    return f"{content_type}; charset={encoding}" if content_type else f"text/plain; charset={encoding}"
+
+
+def rewrite_text_body(body, memento, encoding=None):
+    """Rewrite Wayback URLs without changing the source text encoding."""
+    encoding = memento_encoding(memento) if encoding is None else encoding
+    if encoding is None:
+        return body
+    try:
+        text = body.decode(encoding, errors="surrogateescape")
+        rewritten = filter_text(text)
+        if rewritten == text:
+            return body
+        return rewritten.encode(encoding, errors="surrogateescape")
+    except (LookupError, UnicodeError):
+        return body
 
 
 def request_timeframe(headers, fallback=DEFAULT_TIMEFRAME):
@@ -240,14 +320,23 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 ) as memento:
                     print(f"[{format_date()}] {request_url} => {memento.memento_url}")
                     body = memento.content
-                    content_type = memento.headers.get("Content-Type", "")
+                    content_type = archived_content_type(memento)
+                    encoding, charset_known = memento_encoding_info(memento)
                     if content_type.lower().startswith(TEXT_TYPES):
-                        body = filter_text(
-                            body.decode(memento_encoding(memento), errors="replace")
-                        ).encode("utf-8")
+                        body = rewrite_text_body(body, memento, encoding)
 
                     memento_url = memento.memento_url
                     headers = response_headers(memento.headers)
+                    original_content_type = _raw_memento_headers(memento).get(
+                        "X-Archive-Orig-Content-Type"
+                    )
+                    if original_content_type:
+                        headers["Content-Type"] = original_content_type
+                    if content_type.lower().startswith(TEXT_TYPES) and charset_known:
+                        headers["Content-Type"] = add_content_type_charset(
+                            headers.get("Content-Type") or content_type,
+                            encoding,
+                        )
                     if self.cache is not None:
                         capture_time = capture_timestamp(memento_url)
                         if capture_time:

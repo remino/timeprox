@@ -15,6 +15,7 @@ from urllib.parse import quote, unquote, urlsplit, urlunsplit
 DATABASE_NAME = "timeprox.sqlite3"
 READABLE_PATH_LIMIT = 128
 DEFAULT_PORTS = {"http": 80, "https": 443}
+BODY_FORMAT_VERSION = 2
 
 
 @dataclass(frozen=True)
@@ -145,6 +146,7 @@ class ResponseCache:
                     status INTEGER NOT NULL,
                     headers TEXT NOT NULL,
                     archive_url TEXT NOT NULL,
+                    body_format_version INTEGER NOT NULL DEFAULT 1,
                     PRIMARY KEY (request_url, requested_timeframe)
                 )
                 """
@@ -156,6 +158,12 @@ class ResponseCache:
             if "requested_timeframe" not in columns and "requested_timestamp" in columns:
                 connection.execute(
                     "ALTER TABLE responses RENAME COLUMN requested_timestamp TO requested_timeframe"
+                )
+                columns.remove("requested_timestamp")
+                columns.add("requested_timeframe")
+            if "body_format_version" not in columns:
+                connection.execute(
+                    "ALTER TABLE responses ADD COLUMN body_format_version INTEGER NOT NULL DEFAULT 1"
                 )
             connection.execute(
                 """CREATE TABLE IF NOT EXISTS cache_paths (
@@ -216,6 +224,17 @@ class ResponseCache:
             ).fetchone()
             if row is None:
                 return None
+            cached_headers = json.loads(row["headers"])
+            if (
+                row["body_format_version"] < BODY_FORMAT_VERSION
+                and self._has_rewritten_text_content(cached_headers)
+            ):
+                connection.execute(
+                    """DELETE FROM responses
+                       WHERE request_url = ? AND requested_timeframe = ?""",
+                    (request_url, requested_timeframe),
+                )
+                return None
             body_path = self.root.joinpath(*row["relative_path"].split("/"))
             try:
                 body = body_path.read_bytes()
@@ -228,11 +247,19 @@ class ResponseCache:
                 return None
             return CacheEntry(
                 status=row["status"],
-                headers=json.loads(row["headers"]),
+                headers=cached_headers,
                 body=body,
                 archive_url=row["archive_url"],
                 capture_timestamp=row["capture_timestamp"],
             )
+
+    @staticmethod
+    def _has_rewritten_text_content(headers):
+        content_type = next(
+            (value for name, value in headers.items() if name.lower() == "content-type"),
+            "",
+        )
+        return content_type.lower().startswith(("text/html", "text/plain"))
 
     def put(
         self,
@@ -291,14 +318,15 @@ class ResponseCache:
             connection.execute(
                 """INSERT INTO responses (
                        request_url, requested_timeframe, capture_timestamp,
-                       relative_path, status, headers, archive_url
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?)
+                       relative_path, status, headers, archive_url, body_format_version
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT (request_url, requested_timeframe) DO UPDATE SET
                        capture_timestamp = excluded.capture_timestamp,
                        relative_path = excluded.relative_path,
                        status = excluded.status,
                        headers = excluded.headers,
-                       archive_url = excluded.archive_url""",
+                       archive_url = excluded.archive_url,
+                       body_format_version = excluded.body_format_version""",
                 (
                     canonical_url,
                     requested_timeframe,
@@ -307,5 +335,6 @@ class ResponseCache:
                     status,
                     json.dumps(headers, separators=(",", ":")),
                     archive_url,
+                    BODY_FORMAT_VERSION,
                 ),
             )

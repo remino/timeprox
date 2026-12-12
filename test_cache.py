@@ -234,6 +234,50 @@ class ResponseCacheTests(unittest.TestCase):
             self.assertIn("requested_timeframe", columns)
             self.assertNotIn("requested_timestamp", columns)
 
+    def test_old_text_entries_are_invalidated_but_binary_entries_remain(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache = ResponseCache(directory)
+            cache.put(
+                "http://example.com/page.html",
+                "1999",
+                CAPTURE_TIMESTAMP,
+                200,
+                {"Content-Type": "text/html"},
+                b"old transcoded page",
+                "archive",
+            )
+            cache.put(
+                "http://example.com/image.gif",
+                "1999",
+                CAPTURE_TIMESTAMP,
+                200,
+                {"Content-Type": "image/gif"},
+                b"binary image",
+                "archive",
+            )
+            with cache._database() as connection:
+                connection.execute("UPDATE responses SET body_format_version = 1")
+
+            self.assertIsNone(cache.get("http://example.com/page.html", "1999"))
+            self.assertEqual(
+                cache.get("http://example.com/image.gif", "1999").body,
+                b"binary image",
+            )
+
+            cache.put(
+                "http://example.com/page.html",
+                "1999",
+                CAPTURE_TIMESTAMP,
+                200,
+                {"Content-Type": "text/html"},
+                b"preserved page",
+                "archive",
+            )
+            self.assertEqual(
+                cache.get("http://example.com/page.html", "1999").body,
+                b"preserved page",
+            )
+
 
 if __name__ == "__main__":
     unittest.main()

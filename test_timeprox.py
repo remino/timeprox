@@ -275,24 +275,81 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(response.getheader("Content-Type"), "text/html; charset=windows-1252")
 
     def test_wayback_guessed_charset_is_used_for_text_decoding(self):
+        original = (
+            b'<html><body>\x83\x89<a href="https://web.archive.org/web/20000101/'
+            b'http://example.com/">x</a></body></html>'
+        )
+        rewritten = original.replace(
+            b"https://web.archive.org/web/20000101/http://example.com/",
+            b"http://example.com/",
+        )
         memento = self.make_memento(
             content_type="text/html",
-            content=b"<p>caf\xc3\xa9</p>",
+            content=original,
             encoding="windows-1252",
-            raw_headers={"X-Archive-Guessed-Charset": "utf-8"},
+            raw_headers={"X-Archive-Guessed-Charset": "shift_jis"},
         )
-        _response, body = self.request(memento=memento)
-        self.assertIn("café".encode("utf-8"), body)
+        response, body = self.request(memento=memento)
+        self.assertEqual(body, rewritten)
+        self.assertIn(b"\x83\x89", body)
+        self.assertEqual(
+            response.getheader("Content-Type"),
+            "text/html; charset=shift_jis",
+        )
+
+    def test_utf8_html_keeps_charset_and_rewrites_in_utf8(self):
+        original = (
+            '<html><head>toolbar<!-- End Wayback Rewrite JS Include --></head>'
+            '<body>日本語<a href="https://web.archive.org/web/20000101/'
+            'http://example.com/">x</a></body></html>'
+        ).encode("utf-8")
+        memento = self.make_memento(
+            content_type="text/html; charset=utf-8",
+            content=original,
+            encoding="windows-1252",
+        )
+        response, body = self.request(memento=memento)
+        self.assertNotIn(b"toolbar", body)
+        self.assertIn("日本語".encode("utf-8"), body)
+        self.assertIn(b'href="http://example.com/"', body)
+        self.assertEqual(response.getheader("Content-Type"), "text/html; charset=utf-8")
+
+    def test_archived_windows_1252_charset_overrides_replay_guess(self):
+        original = (
+            b'<html><body>caf\xe9<a href="https://web.archive.org/web/20000101/'
+            b'http://example.com/">x</a></body></html>'
+        )
+        memento = self.make_memento(
+            content_type="text/html",
+            content=original,
+            encoding="utf-8",
+            raw_headers={
+                "X-Archive-Orig-Content-Type": "text/html; charset=windows-1252",
+                "X-Archive-Guessed-Charset": "utf-8",
+            },
+        )
+        response, body = self.request(memento=memento)
+        self.assertIn(b"caf\xe9", body)
+        self.assertNotIn("café".encode("utf-8"), body)
+        self.assertEqual(
+            response.getheader("Content-Type"),
+            "text/html; charset=windows-1252",
+        )
 
     def test_unsupported_guessed_charset_falls_back_to_memento_encoding(self):
         memento = self.make_memento(
             content_type="text/html",
-            content=b"<p>caf\xe9</p>",
+            content=(
+                b'<p>caf\xe9<a href="https://web.archive.org/web/20000101/'
+                b'http://example.com/">x</a></p>'
+            ),
             encoding="windows-1252",
             raw_headers={"X-Archive-Guessed-Charset": "not-a-real-codec"},
         )
-        _response, body = self.request(memento=memento)
-        self.assertIn("café".encode("utf-8"), body)
+        response, body = self.request(memento=memento)
+        self.assertIn(b"caf\xe9", body)
+        self.assertIn(b'href="http://example.com/"', body)
+        self.assertEqual(response.getheader("Content-Type"), "text/html")
 
     def test_configured_timeframe_uses_nearest_capture_and_forwards_user_agent(self):
         response, _body = self.request(

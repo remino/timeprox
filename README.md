@@ -44,6 +44,10 @@ The effective requested timeframe is part of the SQLite lookup key. Body paths a
 
 Timeprox stores response bodies in files and indexes them in a SQLite database under the cache directory. The cache can be deleted at any time; missing cache entries are fetched again from Wayback.
 
+For HTML and plain text, Timeprox honors an archived charset when one is declared. Without one, it keeps the original bytes unless Wayback URL rewriting changes the text, in which case it re-encodes with the same source encoding. It does not force UTF-8 or add a charset that the archive did not provide.
+
+The body format is versioned in SQLite. On access, Timeprox invalidates only older HTML and plain-text cache entries so they can be fetched and stored again with the corrected encoding behavior. Binary cache entries remain available; no manual cache-clearing command is needed.
+
 Readable paths use the first URL that claims a path. Later URLs that map to the same path, such as `/` and `/index.html`, use a hashed path instead.
 
 Timeprox uses the [`wayback` Python package](https://github.com/edgi-govdata-archiving/wayback) to load Wayback captures.
