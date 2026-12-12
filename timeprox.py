@@ -173,7 +173,7 @@ def memento_encoding(memento):
 
 def add_content_type_charset(content_type, encoding):
     """Add a known charset when the archived Content-Type lacks one."""
-    if _content_type_charset(content_type):
+    if not content_type or _content_type_charset(content_type):
         return content_type
     content_type = re.sub(
         r';\s*charset\s*=\s*(?:"[^"]+"|\'[^\']+\'|[^;\s]+)',
@@ -181,7 +181,7 @@ def add_content_type_charset(content_type, encoding):
         content_type,
         flags=re.I,
     ).rstrip(" ;")
-    return f"{content_type}; charset={encoding}" if content_type else f"text/plain; charset={encoding}"
+    return f"{content_type}; charset={encoding}"
 
 
 def rewrite_text_body(body, memento, encoding=None):
