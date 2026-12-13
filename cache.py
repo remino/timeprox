@@ -15,7 +15,7 @@ from urllib.parse import quote, unquote, urlsplit, urlunsplit
 DATABASE_NAME = "timeprox.sqlite3"
 READABLE_PATH_LIMIT = 128
 DEFAULT_PORTS = {"http": 80, "https": 443}
-BODY_FORMAT_VERSION = 3
+BODY_FORMAT_VERSION = 4
 
 
 @dataclass(frozen=True)
@@ -27,6 +27,8 @@ class CacheEntry:
     body: bytes
     archive_url: str
     capture_timestamp: str
+    needs_processing: bool = False
+    source_headers: dict | None = None
 
 
 def default_cache_dir(environ=None):
@@ -147,6 +149,8 @@ class ResponseCache:
                     headers TEXT NOT NULL,
                     archive_url TEXT NOT NULL,
                     body_format_version INTEGER NOT NULL DEFAULT 1,
+                    raw_relative_path TEXT,
+                    source_headers TEXT,
                     PRIMARY KEY (request_url, requested_timeframe)
                 )
                 """
@@ -164,6 +168,14 @@ class ResponseCache:
             if "body_format_version" not in columns:
                 connection.execute(
                     "ALTER TABLE responses ADD COLUMN body_format_version INTEGER NOT NULL DEFAULT 1"
+                )
+            if "raw_relative_path" not in columns:
+                connection.execute(
+                    "ALTER TABLE responses ADD COLUMN raw_relative_path TEXT"
+                )
+            if "source_headers" not in columns:
+                connection.execute(
+                    "ALTER TABLE responses ADD COLUMN source_headers TEXT"
                 )
             connection.execute(
                 """CREATE TABLE IF NOT EXISTS cache_paths (
@@ -184,20 +196,23 @@ class ResponseCache:
     def _backfill_path_reservations(self, connection):
         """Reserve paths already stored by older cache versions."""
         rows = connection.execute(
-            "SELECT request_url, capture_timestamp, relative_path FROM responses"
+            "SELECT request_url, capture_timestamp, relative_path, raw_relative_path "
+            "FROM responses"
         ).fetchall()
         for row in rows:
-            relative_path = row["relative_path"]
-            connection.execute(
-                """INSERT OR IGNORE INTO cache_paths (
-                       path_key, storage_key, relative_path
-                   ) VALUES (?, ?, ?)""",
-                (
-                    relative_path.casefold(),
-                    self._storage_key(row["request_url"], row["capture_timestamp"]),
-                    relative_path,
-                ),
-            )
+            for relative_path in (row["relative_path"], row["raw_relative_path"]):
+                if not relative_path:
+                    continue
+                connection.execute(
+                    """INSERT OR IGNORE INTO cache_paths (
+                           path_key, storage_key, relative_path
+                       ) VALUES (?, ?, ?)""",
+                    (
+                        relative_path.casefold(),
+                        self._storage_key(row["request_url"], row["capture_timestamp"]),
+                        relative_path,
+                    ),
+                )
 
     def _connect(self):
         connection = sqlite3.connect(self.database, timeout=30)
@@ -216,6 +231,7 @@ class ResponseCache:
     def get(self, request_url, requested_timeframe):
         """Return a cached response, or None when it is absent or incomplete."""
         request_url = _canonical_request_url(request_url)
+        legacy_binary = None
         with self._database() as connection:
             row = connection.execute(
                 """SELECT * FROM responses
@@ -225,16 +241,29 @@ class ResponseCache:
             if row is None:
                 return None
             cached_headers = json.loads(row["headers"])
+            raw_headers = json.loads(row["source_headers"] or "{}")
             if (
                 row["body_format_version"] < BODY_FORMAT_VERSION
                 and self._has_rewritten_text_content(cached_headers)
             ):
-                connection.execute(
-                    """DELETE FROM responses
-                       WHERE request_url = ? AND requested_timeframe = ?""",
-                    (request_url, requested_timeframe),
+                if not row["raw_relative_path"] or not raw_headers:
+                    # Legacy text bodies contain Timeprox's edits and cannot be
+                    # promoted to raw. Keep them until a fresh pair is stored.
+                    return None
+                raw_path = self.root.joinpath(*row["raw_relative_path"].split("/"))
+                try:
+                    raw_body = raw_path.read_bytes()
+                except OSError:
+                    return None
+                return CacheEntry(
+                    status=row["status"],
+                    headers=cached_headers,
+                    body=raw_body,
+                    archive_url=row["archive_url"],
+                    capture_timestamp=row["capture_timestamp"],
+                    needs_processing=True,
+                    source_headers=raw_headers,
                 )
-                return None
             body_path = self.root.joinpath(*row["relative_path"].split("/"))
             try:
                 body = body_path.read_bytes()
@@ -245,13 +274,41 @@ class ResponseCache:
                     (request_url, requested_timeframe),
                 )
                 return None
-            return CacheEntry(
-                status=row["status"],
-                headers=cached_headers,
-                body=body,
-                archive_url=row["archive_url"],
-                capture_timestamp=row["capture_timestamp"],
+            if not row["raw_relative_path"]:
+                legacy_binary = (
+                    row["status"],
+                    cached_headers,
+                    body,
+                    row["archive_url"],
+                    row["capture_timestamp"],
+                )
+            elif row["body_format_version"] < BODY_FORMAT_VERSION:
+                connection.execute(
+                    """UPDATE responses SET body_format_version = ?
+                       WHERE request_url = ? AND requested_timeframe = ?""",
+                    (BODY_FORMAT_VERSION, request_url, requested_timeframe),
+                )
+        if legacy_binary is not None:
+            status, cached_headers, body, archive_url, capture_time = legacy_binary
+            self.put(
+                request_url,
+                requested_timeframe,
+                capture_time,
+                status,
+                cached_headers,
+                body,
+                archive_url,
+                raw_body=body,
+                source_headers={},
             )
+            return self.get(request_url, requested_timeframe)
+        return CacheEntry(
+            status=row["status"],
+            headers=cached_headers,
+            body=body,
+            archive_url=row["archive_url"],
+            capture_timestamp=row["capture_timestamp"],
+        )
 
     @staticmethod
     def _has_rewritten_text_content(headers):
@@ -270,71 +327,111 @@ class ResponseCache:
         headers,
         body,
         archive_url,
+        raw_body=None,
+        source_headers=None,
     ):
-        """Persist a response body and its lookup metadata."""
-        candidate_path = cache_location(request_url, capture_timestamp)
+        """Persist raw archive bytes and the response body served to clients."""
+        raw_body = body if raw_body is None else raw_body
+        source_headers = {} if source_headers is None else source_headers
         canonical_url = _canonical_request_url(request_url)
         storage_key = self._storage_key(canonical_url, capture_timestamp)
         with self._database() as connection:
             connection.execute("BEGIN IMMEDIATE")
-            candidate_key = candidate_path.casefold()
-            reservation = connection.execute(
-                "SELECT storage_key, relative_path FROM cache_paths WHERE path_key = ?",
-                (candidate_key,),
-            ).fetchone()
-            if reservation is not None and reservation["storage_key"] != storage_key:
-                candidate_path = cache_location(
-                    request_url, capture_timestamp, force_hash=True
-                )
-                candidate_key = candidate_path.casefold()
-                reservation = connection.execute(
-                    "SELECT storage_key, relative_path FROM cache_paths WHERE path_key = ?",
-                    (candidate_key,),
-                ).fetchone()
-                if reservation is not None and reservation["storage_key"] != storage_key:
-                    raise RuntimeError("hashed cache path is already reserved")
-            relative_path = (
-                reservation["relative_path"]
-                if reservation is not None
-                else candidate_path
+            raw_relative_path = self._reserve_path(
+                connection, request_url, capture_timestamp, "raw", storage_key
             )
-            body_path = self.root.joinpath(*relative_path.split("/"))
-            body_path.parent.mkdir(parents=True, exist_ok=True)
-            with tempfile.NamedTemporaryFile(dir=body_path.parent, delete=False) as stream:
-                temp_path = Path(stream.name)
-                stream.write(body)
-            try:
-                os.replace(temp_path, body_path)
-            finally:
-                temp_path.unlink(missing_ok=True)
-
-            if reservation is None:
-                connection.execute(
-                    """INSERT INTO cache_paths (
-                           path_key, storage_key, relative_path
-                       ) VALUES (?, ?, ?)""",
-                    (candidate_key, storage_key, relative_path),
-                )
+            processed_relative_path = self._reserve_path(
+                connection, request_url, capture_timestamp, "processed", storage_key
+            )
+            self._write_body(raw_relative_path, raw_body)
+            self._write_body(processed_relative_path, body)
             connection.execute(
                 """INSERT INTO responses (
                        request_url, requested_timeframe, capture_timestamp,
-                       relative_path, status, headers, archive_url, body_format_version
-                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                       relative_path, status, headers, archive_url, body_format_version,
+                       raw_relative_path, source_headers
+                   ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                    ON CONFLICT (request_url, requested_timeframe) DO UPDATE SET
                        capture_timestamp = excluded.capture_timestamp,
                        relative_path = excluded.relative_path,
                        status = excluded.status,
                        headers = excluded.headers,
                        archive_url = excluded.archive_url,
-                       body_format_version = excluded.body_format_version""",
+                       body_format_version = excluded.body_format_version,
+                       raw_relative_path = excluded.raw_relative_path,
+                       source_headers = excluded.source_headers""",
                 (
                     canonical_url,
                     requested_timeframe,
                     capture_timestamp,
-                    relative_path,
+                    processed_relative_path,
                     status,
                     json.dumps(headers, separators=(",", ":")),
                     archive_url,
                     BODY_FORMAT_VERSION,
+                    raw_relative_path,
+                    json.dumps(source_headers, separators=(",", ":")),
                 ),
             )
+
+    def update_processed(self, request_url, requested_timeframe, headers, body):
+        """Replace only a derived response after processing a cached raw body."""
+        request_url = _canonical_request_url(request_url)
+        with self._database() as connection:
+            row = connection.execute(
+                """SELECT relative_path FROM responses
+                   WHERE request_url = ? AND requested_timeframe = ?""",
+                (request_url, requested_timeframe),
+            ).fetchone()
+            if row is None:
+                return
+            self._write_body(row["relative_path"], body)
+            connection.execute(
+                """UPDATE responses
+                   SET headers = ?, body_format_version = ?
+                   WHERE request_url = ? AND requested_timeframe = ?""",
+                (
+                    json.dumps(headers, separators=(",", ":")),
+                    BODY_FORMAT_VERSION,
+                    request_url,
+                    requested_timeframe,
+                ),
+            )
+
+    def _reserve_path(self, connection, request_url, capture_timestamp, tree, storage_key):
+        suffix = cache_location(request_url, capture_timestamp)
+        candidate_path = f"{tree}/{suffix}"
+        candidate_key = candidate_path.casefold()
+        reservation = connection.execute(
+            "SELECT storage_key, relative_path FROM cache_paths WHERE path_key = ?",
+            (candidate_key,),
+        ).fetchone()
+        if reservation is not None and reservation["storage_key"] != storage_key:
+            suffix = cache_location(request_url, capture_timestamp, force_hash=True)
+            candidate_path = f"{tree}/{suffix}"
+            candidate_key = candidate_path.casefold()
+            reservation = connection.execute(
+                "SELECT storage_key, relative_path FROM cache_paths WHERE path_key = ?",
+                (candidate_key,),
+            ).fetchone()
+            if reservation is not None and reservation["storage_key"] != storage_key:
+                raise RuntimeError("hashed cache path is already reserved")
+        if reservation is not None:
+            return reservation["relative_path"]
+        connection.execute(
+            """INSERT INTO cache_paths (path_key, storage_key, relative_path)
+               VALUES (?, ?, ?)""",
+            (candidate_key, storage_key, candidate_path),
+        )
+        return candidate_path
+
+    def _write_body(self, relative_path, body):
+        body_path = self.root.joinpath(*relative_path.split("/"))
+        body_path.parent.mkdir(parents=True, exist_ok=True)
+        with tempfile.NamedTemporaryFile(dir=body_path.parent, delete=False) as stream:
+            temp_path = Path(stream.name)
+            stream.write(body)
+        try:
+            os.replace(temp_path, body_path)
+        finally:
+            temp_path.unlink(missing_ok=True)
