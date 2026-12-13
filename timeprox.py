@@ -28,7 +28,8 @@ DEFAULT_USER_AGENT = (
 TEXT_TYPES = ("text/html", "text/plain", "text/css")
 ASSET_REPLAY_WINDOW = timedelta(days=730)
 ASSET_REQUEST_TIMEOUT = 15
-ASSET_REQUEST_RETRIES = 1
+ASSET_REQUEST_RETRIES = 2
+ASSET_REQUEST_BACKOFF = 1
 HOP_BY_HOP_HEADERS = {
     "connection",
     "content-encoding",
@@ -598,6 +599,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 {
                     "timeout": ASSET_REQUEST_TIMEOUT,
                     "retries": ASSET_REQUEST_RETRIES,
+                    "backoff": ASSET_REQUEST_BACKOFF,
                 }
                 if replay_request
                 else {}

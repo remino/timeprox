@@ -512,7 +512,7 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(response.client_options["target_window"], timedelta(days=730))
         self.assertEqual(
             response.session_options,
-            {"timeout": 15, "retries": 1},
+            {"timeout": 15, "retries": 2, "backoff": 1},
         )
 
     def test_custom_timeframe_header_overrides_configured_timeframe(self):
