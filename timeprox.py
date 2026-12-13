@@ -8,7 +8,9 @@ from email.utils import parsedate_to_datetime
 import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
+import random
 import re
+from threading import BoundedSemaphore
 from types import SimpleNamespace
 from urllib.parse import urljoin, urlsplit, urlunsplit
 
@@ -30,6 +32,8 @@ ASSET_REPLAY_WINDOW = timedelta(days=730)
 ASSET_REQUEST_TIMEOUT = 15
 ASSET_REQUEST_RETRIES = 2
 ASSET_REQUEST_BACKOFF = 1
+WAYBACK_FETCH_LIMIT = 6
+WAYBACK_FETCH_SEMAPHORE = BoundedSemaphore(WAYBACK_FETCH_LIMIT)
 HOP_BY_HOP_HEADERS = {
     "connection",
     "content-encoding",
@@ -43,6 +47,38 @@ HOP_BY_HOP_HEADERS = {
     "transfer-encoding",
     "upgrade",
 }
+
+
+class ReplayAssetSession(WaybackSession):
+    """Wayback session with jittered delays for retryable responses/errors."""
+
+    def get_retry_delay(self, retries, response=None):
+        delay = super().get_retry_delay(retries, response)
+        if response is not None and (
+            response.status_code == 429 or not self.should_retry(response)
+        ):
+            return delay
+        return delay + random.uniform(0.25, 0.75)
+
+
+def fetch_memento(client, target, exact, target_window):
+    """Fetch one memento while holding a slot for the Wayback host."""
+    with WAYBACK_FETCH_SEMAPHORE:
+        with client.get_memento(
+            target,
+            exact=exact,
+            target_window=target_window,
+        ) as memento:
+            body = memento.content
+            snapshot = SimpleNamespace(
+                status_code=memento.status_code,
+                headers=dict(memento.headers),
+                _raw_headers=dict(_raw_memento_headers(memento)),
+                encoding=memento.encoding,
+                url=getattr(memento, "url", None),
+                memento_url=memento.memento_url,
+            )
+    return body, snapshot
 
 
 def archive_url(request_url, timeframe=DEFAULT_TIMEFRAME):
@@ -604,48 +640,49 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 if replay_request
                 else {}
             )
-            session = WaybackSession(user_agent=user_agent, **session_options)
+            session_class = ReplayAssetSession if replay_request else WaybackSession
+            session = session_class(user_agent=user_agent, **session_options)
             with WaybackClient(session=session) as client:
-                with client.get_memento(
+                raw_body, memento = fetch_memento(
+                    client,
                     target,
                     exact=False,
                     target_window=(
                         ASSET_REPLAY_WINDOW if replay_request else timedelta.max
                     ),
-                ) as memento:
-                    print(f"[{format_date()}] {request_url} => {memento.memento_url}")
-                    raw_body = memento.content
-                    page_url = original_page_url(
-                        request_url, memento, self.headers.get("Host")
-                    )
-                    capture_time = capture_timestamp(memento.memento_url)
-                    body, headers = prepare_memento_response(
-                        raw_body, memento, page_url, capture_time
-                    )
-                    memento_url = memento.memento_url
-                    if self.cache is not None:
-                        if capture_time:
-                            try:
-                                self.cache.put(
-                                    request_url,
-                                    requested_timeframe,
-                                    capture_time,
-                                    memento.status_code,
-                                    headers,
-                                    body,
-                                    memento_url,
-                                    raw_body=raw_body,
-                                    source_headers=source_header_metadata(
-                                        memento, page_url
-                                    ),
-                                )
-                            except Exception as error:
-                                print(f"{PROXY_NAME}: cache write failed: {error}")
+                )
+                print(f"[{format_date()}] {request_url} => {memento.memento_url}")
+                page_url = original_page_url(
+                    request_url, memento, self.headers.get("Host")
+                )
+                capture_time = capture_timestamp(memento.memento_url)
+                body, headers = prepare_memento_response(
+                    raw_body, memento, page_url, capture_time
+                )
+                memento_url = memento.memento_url
+                if self.cache is not None:
+                    if capture_time:
+                        try:
+                            self.cache.put(
+                                request_url,
+                                requested_timeframe,
+                                capture_time,
+                                memento.status_code,
+                                headers,
+                                body,
+                                memento_url,
+                                raw_body=raw_body,
+                                source_headers=source_header_metadata(
+                                    memento, page_url
+                                ),
+                            )
+                        except Exception as error:
+                            print(f"{PROXY_NAME}: cache write failed: {error}")
 
-                    response_started = True
-                    self.send_memento_response(
-                        memento.status_code, headers, body, memento_url, request_url
-                    )
+                response_started = True
+                self.send_memento_response(
+                    memento.status_code, headers, body, memento_url, request_url
+                )
         except (NoMementoError, MementoPlaybackError):
             if response_started:
                 self.close_connection = True
