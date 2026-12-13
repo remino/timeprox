@@ -15,7 +15,7 @@ from urllib.parse import quote, unquote, urlsplit, urlunsplit
 DATABASE_NAME = "timeprox.sqlite3"
 READABLE_PATH_LIMIT = 128
 DEFAULT_PORTS = {"http": 80, "https": 443}
-BODY_FORMAT_VERSION = 4
+BODY_FORMAT_VERSION = 5
 
 
 @dataclass(frozen=True)
@@ -316,7 +316,7 @@ class ResponseCache:
             (value for name, value in headers.items() if name.lower() == "content-type"),
             "",
         )
-        return content_type.lower().startswith(("text/html", "text/plain"))
+        return content_type.lower().startswith(("text/html", "text/plain", "text/css"))
 
     def put(
         self,

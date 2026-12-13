@@ -5,11 +5,12 @@ import argparse
 import codecs
 from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
+import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 import re
 from types import SimpleNamespace
-from urllib.parse import urlsplit
+from urllib.parse import urljoin, urlsplit, urlunsplit
 
 from cache import ResponseCache, resolve_cache_dir
 from wayback import WaybackClient, WaybackSession
@@ -24,7 +25,10 @@ TIMEFRAME_FALLBACK = "19980614065737"
 DEFAULT_USER_AGENT = (
     f"{PROXY_NAME}/{VERSION} (Python; https://github.com/remino/timeprox)"
 )
-TEXT_TYPES = ("text/html", "text/plain")
+TEXT_TYPES = ("text/html", "text/plain", "text/css")
+ASSET_REPLAY_WINDOW = timedelta(days=730)
+ASSET_REQUEST_TIMEOUT = 15
+ASSET_REQUEST_RETRIES = 1
 HOP_BY_HOP_HEADERS = {
     "connection",
     "content-encoding",
@@ -60,56 +64,205 @@ def prepare_memento_url(url):
     return normalized
 
 
-def filter_text(body):
-    """Remove Wayback UI and route navigation and static assets appropriately."""
-    body = re.sub(r"^[\s\t\r\n]+<", "<", body, count=1, flags=re.I)
-    body = re.sub(
-        r"(<(?:head|html)[^>]*>).*?<!-- End Wayback Rewrite JS Include -->",
-        r"\1",
-        body,
-        count=1,
-        flags=re.I | re.S,
+def _is_archive_replay_url(value):
+    parsed = urlsplit(value)
+    host = (parsed.hostname or "").lower()
+    archive_host = host == "web.archive.org"
+    replay_path = re.match(
+        r"^/web/\d{1,14}(?:(?:[a-z]{2}|fw)_)?/", parsed.path, re.I
     )
+    return bool(replay_path and (archive_host or not parsed.netloc))
+
+
+def _http_archive_url(value):
+    parsed = urlsplit(value)
+    if (parsed.hostname or "").lower() == "web.archive.org":
+        return urlunsplit(("http", parsed.netloc, parsed.path, parsed.query, parsed.fragment))
+    if not parsed.netloc and re.match(
+        r"^/web/\d{1,14}(?:(?:[a-z]{2}|fw)_)?/", parsed.path, re.I
+    ):
+        return urlunsplit(("http", "web.archive.org", parsed.path, parsed.query, parsed.fragment))
+    return value
+
+
+def _replay_original_url(value):
+    parsed = urlsplit(value)
+    match = re.match(
+        r"^/web/\d{1,14}(?:(?:[a-z]{2}|fw)_)?/(https?://.+)$",
+        parsed.path,
+        re.I,
+    )
+    if not match:
+        return None
+    target = match.group(1)
+    if parsed.query:
+        target += "?" + parsed.query
+    if parsed.fragment:
+        target += "#" + parsed.fragment
+    return target
+
+
+def original_page_url(request_url, memento=None, host_header=None):
+    """Resolve the archived page URL used as the base for relative assets."""
+    parsed = urlsplit(request_url)
+    is_replay = bool(
+        re.match(r"^/web/\d{1,14}(?:(?:[a-z]{2}|fw)_)?/", parsed.path, re.I)
+    )
+    if not is_replay:
+        if not parsed.scheme and host_header:
+            return urlunsplit(
+                ("http", host_header, parsed.path, parsed.query, parsed.fragment)
+            )
+        return request_url
+
+    memento_url = getattr(memento, "memento_url", None)
+    original = _replay_original_url(memento_url) if memento_url else None
+    if original:
+        return original
+    original = _replay_original_url(request_url)
+    if original:
+        return original
+    return getattr(memento, "url", None)
+
+
+def is_wayback_replay_request(request_url):
+    """Return whether a request explicitly names a Wayback replay URL."""
+    return bool(
+        re.match(
+            r"^/web/\d{1,14}(?:(?:[a-z]{2}|fw)_)?/",
+            urlsplit(request_url).path,
+            re.I,
+        )
+    )
+
+
+def filter_text(body, page_url=None, capture_time=None, css_document=False, html_document=True):
+    """Remove Wayback UI and rewrite static references to the selected replay."""
+    if html_document:
+        body = re.sub(r"^[\s\t\r\n]+<", "<", body, count=1, flags=re.I)
+        body = re.sub(
+            r"(<(?:head|html)[^>]*>).*?<!-- End Wayback Rewrite JS Include -->",
+            r"\1",
+            body,
+            count=1,
+            flags=re.I | re.S,
+        )
 
     kept_urls = []
 
-    def keep_replay_url(match):
-        value = match.group(0)
-        value = re.sub(r"^https://web\.archive\.org/", "http://web.archive.org/", value, flags=re.I)
-        value = re.sub(r"^//web\.archive\.org/", "http://web.archive.org/", value, flags=re.I)
-        if value.startswith("/web/"):
-            value = "http://web.archive.org" + value
+    def hold_url(value):
         token = f"\x00TIMEPROX_REPLAY_{len(kept_urls)}\x00"
         kept_urls.append(value)
         return token
 
-    replay_url = re.compile(
-        r"(?:(?:https?:)?//web\.archive\.org/web/\d{1,14}(?:(?:[a-z]{2}|fw)_)?/[^\"'\s<>),]+|"
-        r"/web/\d{1,14}(?:(?:[a-z]{2}|fw)_)?/[^\"'\s<>),]+)",
-        re.I,
-    )
-
-    def preserve_attribute(match, attribute):
-        tag = match.group(0)
-        attr_pattern = re.compile(
-            rf"(\b{attribute}\s*=\s*)([\"']?)([^\"'\s>]+)", re.I
+    def rewrite_asset(value, html_encoded=False):
+        decoded = (html.unescape(value) if html_encoded else value).strip()
+        if not decoded or decoded.startswith("#"):
+            return None
+        parts = urlsplit(decoded)
+        if parts.scheme and parts.scheme.lower() not in ("http", "https"):
+            return None
+        if _is_archive_replay_url(decoded):
+            return _http_archive_url(decoded)
+        if (parts.hostname or "").lower() == "web.archive.org":
+            return _http_archive_url(decoded)
+        if not capture_time or not re.fullmatch(r"\d{1,14}", str(capture_time)):
+            return None
+        if not parts.scheme and not page_url:
+            return None
+        resolved = urljoin(page_url, decoded) if not parts.scheme else decoded
+        resolved_parts = urlsplit(resolved)
+        if resolved_parts.scheme.lower() not in ("http", "https") or not resolved_parts.netloc:
+            return None
+        fragment = f"#{resolved_parts.fragment}" if resolved_parts.fragment else ""
+        target = urlunsplit(
+            (resolved_parts.scheme, resolved_parts.netloc, resolved_parts.path, resolved_parts.query, "")
         )
-        return attr_pattern.sub(
-            lambda attr: attr.group(1) + attr.group(2) + replay_url.sub(keep_replay_url, attr.group(3)),
-            tag,
-            count=1,
+        return f"http://web.archive.org/web/{capture_time}id_/{target}{fragment}"
+
+    def rewrite_html_asset(value):
+        rewritten = rewrite_asset(value, html_encoded=True)
+        if rewritten is None:
+            return value
+        return hold_url(html.escape(rewritten, quote=False))
+
+    def rewrite_css(css, html_attribute=False):
+        def replace_url(match):
+            quote_char, value = match.group(1), match.group(2)
+            rewritten = rewrite_asset(value, html_encoded=html_attribute)
+            if rewritten is None:
+                return match.group(0)
+            if html_attribute:
+                rewritten = html.escape(rewritten, quote=False)
+            return "url(" + quote_char + hold_url(rewritten) + quote_char + ")"
+
+        return re.sub(
+            r"url\(\s*([\"']?)(.*?)\1\s*\)",
+            replace_url,
+            css,
+            flags=re.I | re.S,
         )
 
-    def preserve_asset_tag(match):
+    def replace_attribute(tag, attribute, transform):
+        pattern = re.compile(
+            rf"(\b{attribute}\s*=\s*)(?:\"([^\"]*)\"|'([^']*)'|([^\s>]+))",
+            re.I,
+        )
+
+        def replace(match):
+            if match.group(2) is not None:
+                quote_char, value = '"', match.group(2)
+            elif match.group(3) is not None:
+                quote_char, value = "'", match.group(3)
+            else:
+                quote_char, value = "", match.group(4)
+            return match.group(1) + quote_char + transform(value) + quote_char
+
+        return pattern.sub(replace, tag, count=1)
+
+    def rewrite_asset_tag(match):
         tag_name = match.group(1).lower()
         tag = match.group(0)
-        if tag_name == "link" and not re.search(r"\brel\s*=\s*([\"']?)[^\"'\s>]*stylesheet", tag, re.I):
-            return tag
-        attribute = "data" if tag_name == "object" else "href" if tag_name == "link" else "src"
-        return preserve_attribute(match, attribute)
+        attribute = None
+        if tag_name in ("img", "script", "iframe"):
+            attribute = "src"
+        elif tag_name == "object":
+            attribute = "data"
+        elif tag_name == "link" and re.search(
+            r"\brel\s*=\s*(?:\"[^\"]*\bstylesheet\b[^\"]*\"|"
+            r"'[^']*\bstylesheet\b[^']*'|stylesheet\b)",
+            tag,
+            re.I,
+        ):
+            attribute = "href"
+        if attribute:
+            tag = replace_attribute(tag, attribute, rewrite_html_asset)
+        return tag
 
-    body = re.sub(r"<(img|script|link|iframe|object)\b[^>]*>", preserve_asset_tag, body, flags=re.I)
-    body = re.sub(r"url\(\s*([\"']?)(.*?)\1\s*\)", lambda match: "url(" + match.group(1) + replay_url.sub(keep_replay_url, match.group(2)) + match.group(1) + ")", body, flags=re.I)
+    if css_document:
+        body = rewrite_css(body)
+    elif html_document:
+        body = re.sub(
+            r"<(img|script|link|iframe|object)\b[^>]*>",
+            rewrite_asset_tag,
+            body,
+            flags=re.I,
+        )
+        body = re.sub(
+            r"(<style\b[^>]*>)(.*?)(</style\s*>)",
+            lambda style: style.group(1) + rewrite_css(style.group(2)) + style.group(3),
+            body,
+            flags=re.I | re.S,
+        )
+        body = re.sub(
+            r"(\bstyle\s*=\s*)(\"[^\"]*\"|'[^']*')",
+            lambda style: style.group(1)
+            + style.group(2)[0]
+            + rewrite_css(style.group(2)[1:-1], html_attribute=True)
+            + style.group(2)[0],
+            body,
+            flags=re.I,
+        )
 
     # Other replay links, including ordinary navigation and form actions, point
     # back to the archived site's URL and are fetched through Timeprox as needed.
@@ -234,14 +387,23 @@ def add_content_type_charset(content_type, encoding):
     return f"{content_type}; charset={encoding}"
 
 
-def rewrite_text_body(body, memento, encoding=None):
+def rewrite_text_body(
+    body, memento, encoding=None, page_url=None, capture_time=None
+):
     """Rewrite Wayback URLs without changing the source text encoding."""
     encoding = memento_encoding(memento) if encoding is None else encoding
     if encoding is None:
         return body
     try:
         text = body.decode(encoding, errors="surrogateescape")
-        rewritten = filter_text(text)
+        content_type = archived_content_type(memento).lower()
+        rewritten = filter_text(
+            text,
+            page_url=page_url,
+            capture_time=capture_time,
+            css_document=content_type.startswith("text/css"),
+            html_document=content_type.startswith("text/html"),
+        )
         if rewritten == text:
             return body
         return rewritten.encode(encoding, errors="surrogateescape")
@@ -249,12 +411,13 @@ def rewrite_text_body(body, memento, encoding=None):
         return body
 
 
-def source_header_metadata(memento):
+def source_header_metadata(memento, page_url=None):
     """Keep the source headers needed to regenerate the processed response."""
     return {
         "headers": dict(memento.headers),
         "raw_headers": dict(_raw_memento_headers(memento)),
         "encoding": memento.encoding,
+        "original_url": page_url,
     }
 
 
@@ -267,12 +430,17 @@ def memento_from_source_metadata(metadata):
     )
 
 
-def prepare_memento_response(body, memento):
+def prepare_memento_response(body, memento, page_url=None, capture_time=None):
     """Apply Timeprox's text rewriting and derive headers for a replay response."""
     content_type = archived_content_type(memento)
     encoding, charset_known = memento_encoding_info(memento)
+    capture_time = capture_time or capture_timestamp(
+        getattr(memento, "memento_url", "")
+    )
     if content_type.lower().startswith(TEXT_TYPES):
-        body = rewrite_text_body(body, memento, encoding)
+        body = rewrite_text_body(
+            body, memento, encoding, page_url, capture_time
+        )
 
     headers = response_headers(memento.headers)
     original_content_type = _raw_memento_headers(memento).get(
@@ -394,7 +562,10 @@ class ProxyHandler(BaseHTTPRequestHandler):
                             cached.source_headers or {}
                         )
                         cached_body, cached_headers = prepare_memento_response(
-                            cached.body, source_memento
+                            cached.body,
+                            source_memento,
+                            page_url=(cached.source_headers or {}).get("original_url"),
+                            capture_time=cached.capture_timestamp,
                         )
                         self.cache.update_processed(
                             request_url,
@@ -417,22 +588,40 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     return
 
         user_agent = self.headers.get("User-Agent", DEFAULT_USER_AGENT)
+        replay_request = is_wayback_replay_request(request_url)
         target = prepare_memento_url(
             archive_url(request_url, requested_timeframe)
         )
         response_started = False
         try:
-            session = WaybackSession(user_agent=user_agent)
+            session_options = (
+                {
+                    "timeout": ASSET_REQUEST_TIMEOUT,
+                    "retries": ASSET_REQUEST_RETRIES,
+                }
+                if replay_request
+                else {}
+            )
+            session = WaybackSession(user_agent=user_agent, **session_options)
             with WaybackClient(session=session) as client:
                 with client.get_memento(
-                    target, exact=False, target_window=timedelta.max
+                    target,
+                    exact=False,
+                    target_window=(
+                        ASSET_REPLAY_WINDOW if replay_request else timedelta.max
+                    ),
                 ) as memento:
                     print(f"[{format_date()}] {request_url} => {memento.memento_url}")
                     raw_body = memento.content
-                    body, headers = prepare_memento_response(raw_body, memento)
+                    page_url = original_page_url(
+                        request_url, memento, self.headers.get("Host")
+                    )
+                    capture_time = capture_timestamp(memento.memento_url)
+                    body, headers = prepare_memento_response(
+                        raw_body, memento, page_url, capture_time
+                    )
                     memento_url = memento.memento_url
                     if self.cache is not None:
-                        capture_time = capture_timestamp(memento_url)
                         if capture_time:
                             try:
                                 self.cache.put(
@@ -444,7 +633,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
                                     body,
                                     memento_url,
                                     raw_body=raw_body,
-                                    source_headers=source_header_metadata(memento),
+                                    source_headers=source_header_metadata(
+                                        memento, page_url
+                                    ),
                                 )
                             except Exception as error:
                                 print(f"{PROXY_NAME}: cache write failed: {error}")

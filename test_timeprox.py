@@ -15,6 +15,8 @@ from timeprox import (
     archive_url,
     capture_timestamp,
     filter_text,
+    is_wayback_replay_request,
+    original_page_url,
     parse_args,
     prepare_memento_url,
     request_timeframe,
@@ -67,6 +69,12 @@ class ArchiveUrlTests(unittest.TestCase):
         self.assertEqual(
             prepare_memento_url(target),
             "https://web.archive.org/web/20000101000000id_/http://example.com/search?q=retro&lang=en",
+        )
+
+    def test_origin_form_page_uses_host_header_as_relative_asset_base(self):
+        self.assertEqual(
+            original_page_url("/docs/index.html", host_header="example.com"),
+            "http://example.com/docs/index.html",
         )
 
 
@@ -202,6 +210,83 @@ class ResponseTests(unittest.TestCase):
         self.assertIn('action="http://example.org/search"', result)
         self.assertNotIn("web.archive.org", result)
 
+    def test_relative_and_absolute_static_assets_use_page_capture(self):
+        result = filter_text(
+            '<img src="top/logo.gif"><img src="top/main.jpg">'
+            '<script src="../scripts/site.js"></script>'
+            '<link rel="stylesheet" href="/styles/site.css">'
+            '<img src="https://cdn.example.akamaized.net/static/logo.png">'
+            '<img src="//cdn.example.net/static/icon.gif">'
+            '<a href="next.html">next</a><form action="/search"></form>',
+            page_url="http://example.com/",
+            capture_time="19990101123456",
+        )
+        self.assertIn(
+            'src="http://web.archive.org/web/19990101123456id_/http://example.com/top/logo.gif"',
+            result,
+        )
+        self.assertIn(
+            'src="http://web.archive.org/web/19990101123456id_/http://example.com/top/main.jpg"',
+            result,
+        )
+        self.assertIn(
+            'src="http://web.archive.org/web/19990101123456id_/http://example.com/scripts/site.js"',
+            result,
+        )
+        self.assertIn(
+            'href="http://web.archive.org/web/19990101123456id_/http://example.com/styles/site.css"',
+            result,
+        )
+        self.assertIn(
+            'src="http://web.archive.org/web/19990101123456id_/https://cdn.example.akamaized.net/static/logo.png"',
+            result,
+        )
+        self.assertIn(
+            'src="http://web.archive.org/web/19990101123456id_/http://cdn.example.net/static/icon.gif"',
+            result,
+        )
+        self.assertIn('<a href="next.html">next</a>', result)
+        self.assertIn('<form action="/search"></form>', result)
+
+    def test_asset_query_and_fragment_are_preserved_and_escaped(self):
+        result = filter_text(
+            '<img src="../img/logo.gif?size=large&amp;v=2#preview">',
+            page_url="http://example.com/pages/home.html",
+            capture_time="20000101120000",
+        )
+        self.assertIn(
+            'src="http://web.archive.org/web/20000101120000id_/http://example.com/img/logo.gif?size=large&amp;v=2#preview"',
+            result,
+        )
+
+    def test_css_document_relative_urls_are_rewritten(self):
+        result = filter_text(
+            "body { background: url('../img/bg.gif?x=1#top'); "
+            "list-style-image: url(../img/icon.gif) }",
+            page_url="http://example.com/css/site.css",
+            capture_time="20000101120000",
+            css_document=True,
+            html_document=False,
+        )
+        self.assertIn(
+            "url('http://web.archive.org/web/20000101120000id_/http://example.com/img/bg.gif?x=1#top')",
+            result,
+        )
+        self.assertIn(
+            "url(http://web.archive.org/web/20000101120000id_/http://example.com/img/icon.gif)",
+            result,
+        )
+
+    def test_non_http_asset_schemes_and_fragments_remain_unchanged(self):
+        source = (
+            '<img src="mailto:logo@example.com"><script src="javascript:go()"></script>'
+            '<img src="data:image/gif;base64,AAAA"><img src="#local">'
+        )
+        self.assertEqual(
+            filter_text(source, "http://example.com/", "20000101"),
+            source,
+        )
+
     def test_hop_by_hop_and_archive_headers_are_removed(self):
         result = response_headers(
             {
@@ -227,11 +312,13 @@ class ProxyTests(unittest.TestCase):
     ):
         client_options = []
         session_user_agents = []
+        session_options = []
         client_urls = []
 
         class FakeSession:
-            def __init__(self, user_agent):
+            def __init__(self, user_agent, **options):
                 self.headers = {"User-Agent": user_agent}
+                session_options.append(options)
 
         class FakeClient:
             def __init__(self, session):
@@ -288,6 +375,7 @@ class ProxyTests(unittest.TestCase):
             })()
             response.client_options = client_options[-1] if client_options else None
             response.user_agent = session_user_agents[-1] if session_user_agents else None
+            response.session_options = session_options[-1] if session_options else None
             response.target = client_urls[-1] if client_urls else None
             return response, body
         finally:
@@ -362,6 +450,24 @@ class ProxyTests(unittest.TestCase):
             "text/html; charset=windows-1252",
         )
 
+    def test_css_response_rewrites_assets_and_keeps_its_charset(self):
+        response, body = self.request(
+            memento=self.make_memento(
+                "text/css; charset=utf-8",
+                b"body{background:url('../images/bg.gif')}",
+                "utf-8",
+            ),
+            request_url="http://example.com/css/site.css",
+        )
+        self.assertIn(
+            b"url('http://web.archive.org/web/19980614id_/http://example.com/images/bg.gif')",
+            body,
+        )
+        self.assertEqual(
+            response.getheader("Content-Type"),
+            "text/css; charset=utf-8",
+        )
+
     def test_unsupported_guessed_charset_falls_back_to_memento_encoding(self):
         memento = self.make_memento(
             content_type="text/html",
@@ -390,6 +496,23 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(
             response.target,
             "https://web.archive.org/web/19990614065737id_/http://www.yahoo.com/",
+        )
+
+    def test_replay_assets_use_bounded_nearest_capture_and_short_session(self):
+        request_url = (
+            "http://web.archive.org/web/19990101123456id_/"
+            "http://example.com/images/logo.gif"
+        )
+        response, _body = self.request(
+            memento=self.make_memento("image/gif", b"GIF"),
+            request_url=request_url,
+        )
+        self.assertTrue(is_wayback_replay_request(request_url))
+        self.assertFalse(response.client_options["exact"])
+        self.assertEqual(response.client_options["target_window"], timedelta(days=730))
+        self.assertEqual(
+            response.session_options,
+            {"timeout": 15, "retries": 1},
         )
 
     def test_custom_timeframe_header_overrides_configured_timeframe(self):
@@ -544,7 +667,7 @@ class ProxyTests(unittest.TestCase):
                     connection.execute(
                         "SELECT body_format_version FROM responses"
                     ).fetchone()[0],
-                    4,
+                    5,
                 )
 
     def test_rate_limit_is_not_cached(self):

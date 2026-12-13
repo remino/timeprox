@@ -297,12 +297,30 @@ class ResponseCacheTests(unittest.TestCase):
                 b"binary image",
                 "archive",
             )
+            cache.put(
+                "http://example.com/site.css",
+                "1999",
+                CAPTURE_TIMESTAMP,
+                200,
+                {"Content-Type": "text/css"},
+                b"body{background:url(old.css)}",
+                "archive",
+                raw_body=b"body{background:url(raw.css)}",
+                source_headers={
+                    "headers": {"Content-Type": "text/css; charset=utf-8"},
+                    "raw_headers": {},
+                    "encoding": "utf-8",
+                },
+            )
             with cache._database() as connection:
                 connection.execute("UPDATE responses SET body_format_version = 2")
 
             stale = cache.get("http://example.com/page.html", "1999")
             self.assertTrue(stale.needs_processing)
             self.assertEqual(stale.body, b"raw page")
+            stale_css = cache.get("http://example.com/site.css", "1999")
+            self.assertTrue(stale_css.needs_processing)
+            self.assertEqual(stale_css.body, b"body{background:url(raw.css)}")
             self.assertEqual(
                 cache.get("http://example.com/image.gif", "1999").body,
                 b"binary image",
