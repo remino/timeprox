@@ -46,7 +46,9 @@ Timeprox stores response bodies in files and indexes them in a SQLite database u
 
 For HTML and plain text, Timeprox honors an archived charset when one is declared. Without one, it keeps the original bytes unless Wayback URL rewriting changes the text, in which case it re-encodes with the same source encoding. It does not force UTF-8 or add a charset that the archive did not provide.
 
-The body format is versioned in SQLite. On access, Timeprox invalidates only older HTML and plain-text cache entries so they can be fetched and stored again with the corrected encoding behavior. Binary cache entries remain available; no manual cache-clearing command is needed.
+In rewritten pages, archived Wayback replay URLs are kept for static assets (`img`, scripts, stylesheet links, iframes, objects, and CSS `url(...)` references), with HTTPS changed to HTTP for older browsers. Ordinary navigation links and form actions are unwrapped to their original site URLs, so they continue through Timeprox using its configured timeframe.
+
+The body format is versioned in SQLite. On access, Timeprox invalidates older HTML and plain-text cache entries after rewriting policy changes so they can be fetched and stored again. Binary cache entries remain available; no manual cache-clearing command is needed.
 
 Readable paths use the first URL that claims a path. Later URLs that map to the same path, such as `/` and `/index.html`, use a hashed path instead.
 

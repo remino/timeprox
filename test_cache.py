@@ -256,7 +256,7 @@ class ResponseCacheTests(unittest.TestCase):
                 "archive",
             )
             with cache._database() as connection:
-                connection.execute("UPDATE responses SET body_format_version = 1")
+                connection.execute("UPDATE responses SET body_format_version = 2")
 
             self.assertIsNone(cache.get("http://example.com/page.html", "1999"))
             self.assertEqual(

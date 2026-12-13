@@ -60,9 +60,7 @@ def prepare_memento_url(url):
 
 
 def filter_text(body):
-    """Remove Wayback's banner and rewrite links for old HTTP-only browsers."""
-    body = re.sub(r"https://web\.archive\.org/", "http://web.archive.org/", body, flags=re.I)
-    body = re.sub(r"(https?://web\.archive\.org)?/web/\d+(?:/|fw_/)", "", body)
+    """Remove Wayback UI and route navigation and static assets appropriately."""
     body = re.sub(r"^[\s\t\r\n]+<", "<", body, count=1, flags=re.I)
     body = re.sub(
         r"(<(?:head|html)[^>]*>).*?<!-- End Wayback Rewrite JS Include -->",
@@ -71,7 +69,58 @@ def filter_text(body):
         count=1,
         flags=re.I | re.S,
     )
-    return body
+
+    kept_urls = []
+
+    def keep_replay_url(match):
+        value = match.group(0)
+        value = re.sub(r"^https://web\.archive\.org/", "http://web.archive.org/", value, flags=re.I)
+        value = re.sub(r"^//web\.archive\.org/", "http://web.archive.org/", value, flags=re.I)
+        if value.startswith("/web/"):
+            value = "http://web.archive.org" + value
+        token = f"\x00TIMEPROX_REPLAY_{len(kept_urls)}\x00"
+        kept_urls.append(value)
+        return token
+
+    replay_url = re.compile(
+        r"(?:(?:https?:)?//web\.archive\.org/web/\d{1,14}(?:(?:[a-z]{2}|fw)_)?/[^\"'\s<>),]+|"
+        r"/web/\d{1,14}(?:(?:[a-z]{2}|fw)_)?/[^\"'\s<>),]+)",
+        re.I,
+    )
+
+    def preserve_attribute(match, attribute):
+        tag = match.group(0)
+        attr_pattern = re.compile(
+            rf"(\b{attribute}\s*=\s*)([\"']?)([^\"'\s>]+)", re.I
+        )
+        return attr_pattern.sub(
+            lambda attr: attr.group(1) + attr.group(2) + replay_url.sub(keep_replay_url, attr.group(3)),
+            tag,
+            count=1,
+        )
+
+    def preserve_asset_tag(match):
+        tag_name = match.group(1).lower()
+        tag = match.group(0)
+        if tag_name == "link" and not re.search(r"\brel\s*=\s*([\"']?)[^\"'\s>]*stylesheet", tag, re.I):
+            return tag
+        attribute = "data" if tag_name == "object" else "href" if tag_name == "link" else "src"
+        return preserve_attribute(match, attribute)
+
+    body = re.sub(r"<(img|script|link|iframe|object)\b[^>]*>", preserve_asset_tag, body, flags=re.I)
+    body = re.sub(r"url\(\s*([\"']?)(.*?)\1\s*\)", lambda match: "url(" + match.group(1) + replay_url.sub(keep_replay_url, match.group(2)) + match.group(1) + ")", body, flags=re.I)
+
+    # Other replay links, including ordinary navigation and form actions, point
+    # back to the archived site's URL and are fetched through Timeprox as needed.
+    body = re.sub(
+        r"(?:https?:)?//web\.archive\.org/web/\d{1,14}(?:(?:[a-z]{2}|fw)_)?/|/web/\d{1,14}(?:(?:[a-z]{2}|fw)_)?/",
+        "",
+        body,
+        flags=re.I,
+    )
+    for index, value in enumerate(kept_urls):
+        body = body.replace(f"\x00TIMEPROX_REPLAY_{index}\x00", value)
+    return re.sub(r"https://web\.archive\.org/", "http://web.archive.org/", body, flags=re.I)
 
 
 def response_headers(headers):

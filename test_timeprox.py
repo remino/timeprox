@@ -176,6 +176,31 @@ class ResponseTests(unittest.TestCase):
         self.assertNotIn("banner", result)
         self.assertIn('href="http://example.org/"', result)
 
+    def test_static_wayback_replay_urls_are_preserved_over_http(self):
+        result = filter_text(
+            '<img src="https://web.archive.org/web/19990101id_/http://example.org/a.gif">'
+            '<script src="https://web.archive.org/web/19990101js_/http://example.org/a.js"></script>'
+            '<link rel="stylesheet" href="https://web.archive.org/web/19990101cs_/http://example.org/a.css">'
+            '<iframe src="https://web.archive.org/web/19990101if_/http://example.org/"></iframe>'
+            '<object data="https://web.archive.org/web/19990101id_/http://example.org/a"></object>'
+            '<div style="background:url(https://web.archive.org/web/19990101im_/http://example.org/bg.gif)"></div>'
+        )
+        self.assertIn('src="http://web.archive.org/web/19990101id_/http://example.org/a.gif"', result)
+        self.assertIn('src="http://web.archive.org/web/19990101js_/http://example.org/a.js"', result)
+        self.assertIn('href="http://web.archive.org/web/19990101cs_/http://example.org/a.css"', result)
+        self.assertIn('src="http://web.archive.org/web/19990101if_/http://example.org/"', result)
+        self.assertIn('data="http://web.archive.org/web/19990101id_/http://example.org/a"', result)
+        self.assertIn('url(http://web.archive.org/web/19990101im_/http://example.org/bg.gif)', result)
+
+    def test_wayback_navigation_links_are_unwrapped_to_original_urls(self):
+        result = filter_text(
+            '<a href="https://web.archive.org/web/19990101id_/http://example.org/next">next</a>'
+            '<form action="https://web.archive.org/web/19990101/http://example.org/search"></form>'
+        )
+        self.assertIn('href="http://example.org/next"', result)
+        self.assertIn('action="http://example.org/search"', result)
+        self.assertNotIn("web.archive.org", result)
+
     def test_hop_by_hop_and_archive_headers_are_removed(self):
         result = response_headers(
             {

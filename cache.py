@@ -15,7 +15,7 @@ from urllib.parse import quote, unquote, urlsplit, urlunsplit
 DATABASE_NAME = "timeprox.sqlite3"
 READABLE_PATH_LIMIT = 128
 DEFAULT_PORTS = {"http": 80, "https": 443}
-BODY_FORMAT_VERSION = 2
+BODY_FORMAT_VERSION = 3
 
 
 @dataclass(frozen=True)
