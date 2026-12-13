@@ -3,6 +3,7 @@ import unittest
 from contextlib import redirect_stdout
 from datetime import timedelta
 from io import BytesIO, StringIO
+from pathlib import Path
 from unittest.mock import patch
 
 from wayback.exceptions import NoMementoError, RateLimitError
@@ -492,6 +493,59 @@ class ProxyTests(unittest.TestCase):
         self.assertEqual(second_body, first_body)
         self.assertEqual(second.getheader("X-timeprox-archive-url"), memento.memento_url)
         self.assertIsNone(second.target)
+
+    def test_cache_stores_raw_and_processed_bodies_in_separate_trees(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache = ResponseCache(directory)
+            original = (
+                b'<html><head>toolbar<!-- End Wayback Rewrite JS Include --></head>'
+                b'<a href="https://web.archive.org/web/20000101/'
+                b'http://example.com/">x</a></html>'
+            )
+            memento = self.make_memento(content=original)
+            _response, served_body = self.request(memento=memento, cache=cache)
+
+            with cache._database() as connection:
+                row = connection.execute("SELECT * FROM responses").fetchone()
+            raw_path = Path(directory) / row["raw_relative_path"]
+            processed_path = Path(directory) / row["relative_path"]
+            self.assertTrue(row["raw_relative_path"].startswith("raw/"))
+            self.assertTrue(row["relative_path"].startswith("processed/"))
+            self.assertEqual(raw_path.read_bytes(), original)
+            self.assertEqual(processed_path.read_bytes(), served_body)
+            self.assertIn(b"toolbar", raw_path.read_bytes())
+            self.assertNotIn(b"toolbar", processed_path.read_bytes())
+
+    def test_stale_processed_cache_is_regenerated_from_raw_without_wayback(self):
+        with tempfile.TemporaryDirectory() as directory:
+            cache = ResponseCache(directory)
+            original = (
+                b'<html><head>toolbar<!-- End Wayback Rewrite JS Include --></head>'
+                b'<a href="https://web.archive.org/web/20000101/'
+                b'http://example.com/">x</a></html>'
+            )
+            memento = self.make_memento(content=original)
+            self.request(memento=memento, cache=cache)
+            with cache._database() as connection:
+                connection.execute("UPDATE responses SET body_format_version = 3")
+                row = connection.execute("SELECT relative_path FROM responses").fetchone()
+            processed_path = Path(directory) / row["relative_path"]
+            processed_path.write_bytes(b"stale processed body")
+
+            response, body = self.request(cache=cache)
+
+            self.assertEqual(response.status, 200)
+            self.assertIsNone(response.target)
+            self.assertNotIn(b"toolbar", body)
+            self.assertIn(b'href="http://example.com/"', body)
+            self.assertNotEqual(body, b"stale processed body")
+            with cache._database() as connection:
+                self.assertEqual(
+                    connection.execute(
+                        "SELECT body_format_version FROM responses"
+                    ).fetchone()[0],
+                    4,
+                )
 
     def test_rate_limit_is_not_cached(self):
         with tempfile.TemporaryDirectory() as directory:

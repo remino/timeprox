@@ -42,13 +42,13 @@ curl -x http://localhost:3000 -H 'X-Timeprox-Timeframe: 1999' http://www.yahoo.c
 
 The effective requested timeframe is part of the SQLite lookup key. Body paths and hashes use the capture timestamp returned by Wayback, so requests for different timeframes can share a body when they resolve to the same capture.
 
-Timeprox stores response bodies in files and indexes them in a SQLite database under the cache directory. The cache can be deleted at any time; missing cache entries are fetched again from Wayback.
+Timeprox stores response bodies in files and indexes them in a SQLite database under the cache directory. Each capture has parallel `raw/` and `processed/` trees. Both use the URL-shaped layout `<tree>/<capture>/<protocol>/<domain>/<path>` (with the existing hash layout for ambiguous paths). The SQLite index retains the request URL, timeframe, capture URL, and response headers for both copies. Open files under `raw/` directly in a browser for best-effort local browsing; those files are the bytes returned by Wayback before Timeprox rewrites them, so links may still depend on Wayback or the network. Timeprox serves files from `processed/`. The cache can be deleted at any time; missing cache entries are fetched again from Wayback.
 
 For HTML and plain text, Timeprox honors an archived charset when one is declared. Without one, it keeps the original bytes unless Wayback URL rewriting changes the text, in which case it re-encodes with the same source encoding. It does not force UTF-8 or add a charset that the archive did not provide.
 
 In rewritten pages, archived Wayback replay URLs are kept for static assets (`img`, scripts, stylesheet links, iframes, objects, and CSS `url(...)` references), with HTTPS changed to HTTP for older browsers. Ordinary navigation links and form actions are unwrapped to their original site URLs, so they continue through Timeprox using its configured timeframe.
 
-The body format is versioned in SQLite. On access, Timeprox invalidates older HTML and plain-text cache entries after rewriting policy changes so they can be fetched and stored again. Binary cache entries remain available; no manual cache-clearing command is needed.
+The processed body format is versioned in SQLite. When rewriting rules change, Timeprox regenerates processed text from the saved raw body. Older cache entries created before raw bodies were stored have no recoverable raw HTML/text, so Timeprox refetches those entries lazily when requested and keeps the old file until the replacement is stored. Older binary entries are copied into both trees locally because Timeprox did not rewrite their bodies. Legacy files are not deleted automatically.
 
 Readable paths use the first URL that claims a path. Later URLs that map to the same path, such as `/` and `/index.html`, use a hashed path instead.
 

@@ -8,6 +8,7 @@ from email.utils import parsedate_to_datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import os
 import re
+from types import SimpleNamespace
 from urllib.parse import urlsplit
 
 from cache import ResponseCache, resolve_cache_dir
@@ -248,6 +249,45 @@ def rewrite_text_body(body, memento, encoding=None):
         return body
 
 
+def source_header_metadata(memento):
+    """Keep the source headers needed to regenerate the processed response."""
+    return {
+        "headers": dict(memento.headers),
+        "raw_headers": dict(_raw_memento_headers(memento)),
+        "encoding": memento.encoding,
+    }
+
+
+def memento_from_source_metadata(metadata):
+    """Reconstruct the small memento interface used by response processing."""
+    return SimpleNamespace(
+        headers=metadata["headers"],
+        _raw_headers=metadata.get("raw_headers", {}),
+        encoding=metadata.get("encoding"),
+    )
+
+
+def prepare_memento_response(body, memento):
+    """Apply Timeprox's text rewriting and derive headers for a replay response."""
+    content_type = archived_content_type(memento)
+    encoding, charset_known = memento_encoding_info(memento)
+    if content_type.lower().startswith(TEXT_TYPES):
+        body = rewrite_text_body(body, memento, encoding)
+
+    headers = response_headers(memento.headers)
+    original_content_type = _raw_memento_headers(memento).get(
+        "X-Archive-Orig-Content-Type"
+    )
+    if original_content_type:
+        headers["Content-Type"] = original_content_type
+    if content_type.lower().startswith(TEXT_TYPES) and charset_known:
+        headers["Content-Type"] = add_content_type_charset(
+            headers.get("Content-Type") or content_type,
+            encoding,
+        )
+    return body, headers
+
+
 def request_timeframe(headers, fallback=DEFAULT_TIMEFRAME):
     """Select a per-request timeframe from custom or Memento headers."""
     timeframe = headers.get("X-Timeprox-Timeframe")
@@ -346,15 +386,35 @@ class ProxyHandler(BaseHTTPRequestHandler):
                 print(f"{PROXY_NAME}: cache read failed: {error}")
                 cached = None
             if cached is not None:
-                print(f"[{format_date()}] {request_url} => {cached.archive_url} [cache]")
-                self.send_memento_response(
-                    cached.status,
-                    cached.headers,
-                    cached.body,
-                    cached.archive_url,
-                    request_url,
-                )
-                return
+                cached_body = cached.body
+                cached_headers = cached.headers
+                if cached.needs_processing:
+                    try:
+                        source_memento = memento_from_source_metadata(
+                            cached.source_headers or {}
+                        )
+                        cached_body, cached_headers = prepare_memento_response(
+                            cached.body, source_memento
+                        )
+                        self.cache.update_processed(
+                            request_url,
+                            requested_timeframe,
+                            cached_headers,
+                            cached_body,
+                        )
+                    except Exception as error:
+                        print(f"{PROXY_NAME}: cache refresh failed: {error}")
+                        cached = None
+                if cached is not None:
+                    print(f"[{format_date()}] {request_url} => {cached.archive_url} [cache]")
+                    self.send_memento_response(
+                        cached.status,
+                        cached_headers,
+                        cached_body,
+                        cached.archive_url,
+                        request_url,
+                    )
+                    return
 
         user_agent = self.headers.get("User-Agent", DEFAULT_USER_AGENT)
         target = prepare_memento_url(
@@ -368,24 +428,9 @@ class ProxyHandler(BaseHTTPRequestHandler):
                     target, exact=False, target_window=timedelta.max
                 ) as memento:
                     print(f"[{format_date()}] {request_url} => {memento.memento_url}")
-                    body = memento.content
-                    content_type = archived_content_type(memento)
-                    encoding, charset_known = memento_encoding_info(memento)
-                    if content_type.lower().startswith(TEXT_TYPES):
-                        body = rewrite_text_body(body, memento, encoding)
-
+                    raw_body = memento.content
+                    body, headers = prepare_memento_response(raw_body, memento)
                     memento_url = memento.memento_url
-                    headers = response_headers(memento.headers)
-                    original_content_type = _raw_memento_headers(memento).get(
-                        "X-Archive-Orig-Content-Type"
-                    )
-                    if original_content_type:
-                        headers["Content-Type"] = original_content_type
-                    if content_type.lower().startswith(TEXT_TYPES) and charset_known:
-                        headers["Content-Type"] = add_content_type_charset(
-                            headers.get("Content-Type") or content_type,
-                            encoding,
-                        )
                     if self.cache is not None:
                         capture_time = capture_timestamp(memento_url)
                         if capture_time:
@@ -398,6 +443,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
                                     headers,
                                     body,
                                     memento_url,
+                                    raw_body=raw_body,
+                                    source_headers=source_header_metadata(memento),
                                 )
                             except Exception as error:
                                 print(f"{PROXY_NAME}: cache write failed: {error}")
