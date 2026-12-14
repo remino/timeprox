@@ -19,6 +19,7 @@ from urllib.parse import urljoin, urlsplit, urlunsplit
 from cache import ResponseCache, resolve_cache_dir
 from wayback import WaybackClient, WaybackSession
 from wayback.exceptions import NoMementoError, MementoPlaybackError, RateLimitError
+from wayback_httpx import HTTPXTransportAdapter
 
 
 DEFAULT_PORT = 3000
@@ -630,6 +631,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
     protocol_version = "HTTP/1.0"
     timeframe = DEFAULT_TIMEFRAME
     cache = None
+    transport_adapter = None
 
     def send_memento_response(self, status, headers, body, memento_url, request_url):
         response_headers = dict(headers)
@@ -708,6 +710,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
             )
             session_class = ReplayAssetSession if replay_request else WaybackSession
             session = session_class(user_agent=user_agent, **session_options)
+            if self.transport_adapter is not None:
+                self.transport_adapter.mount(session)
             with WaybackClient(session=session) as client:
                 raw_body, memento = fetch_memento(
                     client,
@@ -810,6 +814,9 @@ def main(argv=None):
     args = parse_args(argv)
     ProxyHandler.timeframe = args.timeframe
     ProxyHandler.cache = ResponseCache(args.cache_dir)
+    ProxyHandler.transport_adapter = HTTPXTransportAdapter(
+        max_connections=WAYBACK_FETCH_LIMIT
+    )
     server = ThreadingHTTPServer(("", args.port), ProxyHandler)
     print(f"HTTP Proxy: http://localhost:{args.port}")
     print(f"Cache: {args.cache_dir}")
@@ -819,6 +826,7 @@ def main(argv=None):
         pass
     finally:
         server.server_close()
+        ProxyHandler.transport_adapter.shutdown()
 
 
 if __name__ == "__main__":

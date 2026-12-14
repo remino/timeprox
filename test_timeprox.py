@@ -357,8 +357,8 @@ class ProxyTests(unittest.TestCase):
         handler._headers_buffer = []
         try:
             with patch("timeprox.WaybackSession", FakeSession), patch(
-                "timeprox.WaybackClient", FakeClient
-            ):
+                "timeprox.ReplayAssetSession", FakeSession
+            ), patch("timeprox.WaybackClient", FakeClient):
                 handler.do_GET()
             raw = handler.wfile.getvalue()
             header, body = raw.split(b"\r\n\r\n", 1)
@@ -589,13 +589,15 @@ class ProxyTests(unittest.TestCase):
     def test_missing_memento_returns_proxy_404(self):
         response, body = self.request(error=NoMementoError())
         self.assertEqual(response.status, 404)
-        self.assertEqual(body, b"timeprox: Not Found")
+        self.assertIn(b"timeprox: Not Found", body)
+        self.assertIn(b"Wayback URL:", body)
 
     def test_wayback_rate_limit_is_forwarded_as_429(self):
         response, body = self.request(error=RateLimitError(None, 15))
         self.assertEqual(response.status, 429)
         self.assertEqual(response.getheader("Retry-After"), "15")
-        self.assertEqual(body, b"timeprox: Wayback rate limit exceeded")
+        self.assertIn(b"timeprox: Wayback rate limit exceeded", body)
+        self.assertIn(b"retry after 15 s", body)
 
     def test_binary_response_is_forwarded_unchanged(self):
         binary = b"\x00\x89GIF\xff"
@@ -679,7 +681,8 @@ class ProxyTests(unittest.TestCase):
     def test_upstream_failure_returns_proxy_502(self):
         response, body = self.request(error=RuntimeError("offline"))
         self.assertEqual(response.status, 502)
-        self.assertEqual(body, b"timeprox: Bad Gateway")
+        self.assertIn(b"timeprox: Bad Gateway", body)
+        self.assertIn(b"offline", body)
 
 
 if __name__ == "__main__":
