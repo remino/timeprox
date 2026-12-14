@@ -4,6 +4,7 @@
 import argparse
 import codecs
 from datetime import datetime, timedelta, timezone
+import errno
 from email.utils import parsedate_to_datetime
 import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -552,13 +553,33 @@ def parse_args(argv=None, environ=None):
 
 def send_text_response(handler, status, text, retry_after=None):
     body = text.encode()
-    handler.send_response(status)
-    handler.send_header("Content-Type", "text/plain; charset=utf-8")
-    handler.send_header("Content-Length", str(len(body)))
+    headers = {
+        "Content-Type": "text/plain; charset=utf-8",
+        "Content-Length": str(len(body)),
+    }
     if retry_after:
-        handler.send_header("Retry-After", str(retry_after))
-    handler.end_headers()
-    handler.wfile.write(body)
+        headers["Retry-After"] = str(retry_after)
+    write_response(handler, status, headers, body)
+
+
+def write_response(handler, status, headers, body):
+    """Write an HTTP response, quietly stopping if the client disconnected."""
+    try:
+        handler.send_response(status)
+        for name, value in headers.items():
+            handler.send_header(name, value)
+        handler.end_headers()
+        handler.wfile.write(body)
+    except OSError as error:
+        if error.errno not in {
+            errno.EPIPE,
+            errno.ECONNRESET,
+            errno.ECONNABORTED,
+            errno.ENOTCONN,
+        }:
+            raise
+        handler.close_connection = True
+        LOGGER.debug("Client disconnected while receiving HTTP %s", status)
 
 
 def upstream_error_message(error):
@@ -611,14 +632,15 @@ class ProxyHandler(BaseHTTPRequestHandler):
     cache = None
 
     def send_memento_response(self, status, headers, body, memento_url, request_url):
-        self.send_response(status)
-        for name, value in headers.items():
-            self.send_header(name, value)
-        self.send_header("X-timeprox-archive-url", memento_url)
-        self.send_header("X-timeprox-request-time", format_date())
-        self.send_header("X-timeprox-request-url", request_url)
-        self.end_headers()
-        self.wfile.write(body)
+        response_headers = dict(headers)
+        response_headers.update(
+            {
+                "X-timeprox-archive-url": memento_url,
+                "X-timeprox-request-time": format_date(),
+                "X-timeprox-request-url": request_url,
+            }
+        )
+        write_response(self, status, response_headers, body)
 
     def do_GET(self):
         request_url = self.path
