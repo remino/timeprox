@@ -7,6 +7,7 @@ from datetime import datetime, timedelta, timezone
 from email.utils import parsedate_to_datetime
 import html
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+import logging
 import os
 import random
 import re
@@ -22,6 +23,7 @@ from wayback.exceptions import NoMementoError, MementoPlaybackError, RateLimitEr
 DEFAULT_PORT = 3000
 DEFAULT_TIMEFRAME = ""
 PROXY_NAME = "timeprox"
+LOGGER = logging.getLogger(PROXY_NAME)
 VERSION = "0.6.0"
 TIMEFRAME_FALLBACK = "19980614065737"
 DEFAULT_USER_AGENT = (
@@ -559,6 +561,48 @@ def send_text_response(handler, status, text, retry_after=None):
     handler.wfile.write(body)
 
 
+def upstream_error_message(error):
+    """Return a readable upstream error, including an HTTP response body."""
+    messages = []
+    message = str(error).strip()
+    if message:
+        messages.append(message)
+
+    response = getattr(error, "response", None)
+    if response is not None:
+        response_headers = getattr(response, "headers", {}) or {}
+        content_type = response_headers.get("Content-Type", "")
+        if content_type.lower().startswith(
+            ("text/", "application/json", "application/xml")
+        ):
+            try:
+                response_text = response.text.strip()
+            except Exception:
+                response_text = ""
+            if response_text and response_text not in messages:
+                messages.append(response_text)
+
+    cleaned = []
+    for item in messages:
+        item = "".join(char for char in item if char in "\n\t" or ord(char) >= 32)
+        if item:
+            cleaned.append(item[:1500])
+    return "\n".join(cleaned)
+
+
+def proxy_error_page(title, error, request_url, target):
+    """Build a plain-text error page with the failing request and upstream detail."""
+    lines = [
+        f"{PROXY_NAME}: {title}",
+        f"Request: {request_url}",
+        f"Wayback URL: {target}",
+    ]
+    detail = upstream_error_message(error)
+    if detail:
+        lines.extend(("", f"Upstream details: {detail}"))
+    return "\n".join(lines)
+
+
 class ProxyHandler(BaseHTTPRequestHandler):
     """Fetch and relay archived responses to browser clients."""
 
@@ -587,8 +631,8 @@ class ProxyHandler(BaseHTTPRequestHandler):
         if self.cache is not None:
             try:
                 cached = self.cache.get(request_url, requested_timeframe)
-            except Exception as error:
-                print(f"{PROXY_NAME}: cache read failed: {error}")
+            except Exception:
+                LOGGER.exception("Cache read failed for %s", request_url)
                 cached = None
             if cached is not None:
                 cached_body = cached.body
@@ -610,11 +654,11 @@ class ProxyHandler(BaseHTTPRequestHandler):
                             cached_headers,
                             cached_body,
                         )
-                    except Exception as error:
-                        print(f"{PROXY_NAME}: cache refresh failed: {error}")
+                    except Exception:
+                        LOGGER.exception("Cache refresh failed for %s", request_url)
                         cached = None
                 if cached is not None:
-                    print(f"[{format_date()}] {request_url} => {cached.archive_url} [cache]")
+                    LOGGER.info("%s => %s [cache]", request_url, cached.archive_url)
                     self.send_memento_response(
                         cached.status,
                         cached_headers,
@@ -651,7 +695,7 @@ class ProxyHandler(BaseHTTPRequestHandler):
                         ASSET_REPLAY_WINDOW if replay_request else timedelta.max
                     ),
                 )
-                print(f"[{format_date()}] {request_url} => {memento.memento_url}")
+                LOGGER.info("%s => %s", request_url, memento.memento_url)
                 page_url = original_page_url(
                     request_url, memento, self.headers.get("Host")
                 )
@@ -676,40 +720,71 @@ class ProxyHandler(BaseHTTPRequestHandler):
                                     memento, page_url
                                 ),
                             )
-                        except Exception as error:
-                            print(f"{PROXY_NAME}: cache write failed: {error}")
+                        except Exception:
+                            LOGGER.exception("Cache write failed for %s", request_url)
 
                 response_started = True
                 self.send_memento_response(
                     memento.status_code, headers, body, memento_url, request_url
                 )
-        except (NoMementoError, MementoPlaybackError):
+        except (NoMementoError, MementoPlaybackError) as error:
             if response_started:
                 self.close_connection = True
                 return
-            send_text_response(self, 404, f"{PROXY_NAME}: Not Found")
+            LOGGER.warning(
+                "Wayback replay failed (404) request=%s target=%s error=%s",
+                request_url,
+                target,
+                upstream_error_message(error) or "no capture available",
+            )
+            send_text_response(
+                self,
+                404,
+                proxy_error_page("Not Found", error, request_url, target),
+            )
         except RateLimitError as error:
+            if response_started:
+                self.close_connection = True
+                return
+            LOGGER.warning(
+                "Wayback rate limit (429) request=%s target=%s error=%s",
+                request_url,
+                target,
+                upstream_error_message(error) or "rate limit exceeded",
+            )
+            send_text_response(
+                self,
+                429,
+                proxy_error_page(
+                    "Wayback rate limit exceeded", error, request_url, target
+                ),
+                error.retry_after,
+            )
+        except Exception as error:  # upstream and transport errors become a proxy gateway error
+            LOGGER.exception(
+                "Wayback request failed (502) request=%s target=%s timeframe=%s",
+                request_url,
+                target,
+                requested_timeframe,
+            )
             if response_started:
                 self.close_connection = True
                 return
             send_text_response(
                 self,
-                429,
-                f"{PROXY_NAME}: Wayback rate limit exceeded",
-                error.retry_after,
+                502,
+                proxy_error_page("Bad Gateway", error, request_url, target),
             )
-        except Exception as error:  # upstream and transport errors become a proxy gateway error
-            print(error)
-            if response_started:
-                self.close_connection = True
-                return
-            send_text_response(self, 502, f"{PROXY_NAME}: Bad Gateway")
 
     def log_message(self, _format, *_args):
         return
 
 
 def main(argv=None):
+    logging.basicConfig(
+        level=logging.INFO,
+        format="%(asctime)s %(levelname)s %(message)s",
+    )
     args = parse_args(argv)
     ProxyHandler.timeframe = args.timeframe
     ProxyHandler.cache = ResponseCache(args.cache_dir)
