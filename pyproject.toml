@@ -8,10 +8,10 @@ version = "0.6.0"
 description = "HTTP proxy to the Wayback Machine for retro browsers"
 readme = "README.md"
 requires-python = ">=3.10"
-dependencies = ["wayback>=0.5.1"]
+dependencies = ["httpx[http2]>=0.28", "wayback>=0.5.1"]
 
 [project.scripts]
 timeprox = "timeprox:main"
 
 [tool.setuptools]
-py-modules = ["cache", "timeprox"]
+py-modules = ["cache", "timeprox", "wayback_httpx"]
